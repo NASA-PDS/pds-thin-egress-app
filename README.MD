@@ -5,7 +5,7 @@
 ![Last Good Build](https://img.shields.io/endpoint.svg?url=https%3A%2F%2Fs3.amazonaws.com%2Fasf.public.code%2Fthin-egress-app%2Flastgoodbuild.json)
 [![Last Release](https://img.shields.io/endpoint.svg?url=https%3A%2F%2Fs3.amazonaws.com%2Fasf.public.code%2Fthin-egress-app%2Flastrelease.json)]((https://github.com/asfadmin/thin-egress-app/releases/latest))
 ![Test Results](https://img.shields.io/endpoint.svg?url=https%3A%2F%2Fs3.amazonaws.com%2Fasf.public.code%2Fthin-egress-app%2Ftestresults.json)
-[![codecov](https://codecov.io/gh/asfadmin/thin-egress-app/branch/master/graph/badge.svg?token=Jd5l4IVpkM)](https://codecov.io/gh/asfadmin/thin-egress-app)
+[![codecov](https://codecov.io/gh/asfadmin/thin-egress-app/branch/main/graph/badge.svg?token=Jd5l4IVpkM)](https://codecov.io/gh/asfadmin/thin-egress-app)
 [![Safety Badge](https://pyup.io/repos/github/asfadmin/thin-egress-app/shield.svg?t=1559317620375)](https://pyup.io/account/repos/github/asfadmin/thin-egress-app/)
 [![CodeFactor](https://www.codefactor.io/repository/github/asfadmin/thin-egress-app/badge)](https://www.codefactor.io/repository/github/asfadmin/thin-egress-app)
 
@@ -40,7 +40,7 @@ releases see the [GitHub Actions README](.github/workflows/README.md).*
 In order to build TEA, you will need to have a few tools installed:
 
 - `make` for build automation
-- `python3.8` for running tests and creating the CloudFormation template
+- `python3.12` for running tests and creating the CloudFormation template
 - `docker` for building the dependency layer
 - `git` for installing rain-api-core
 - `zip` for creating zip files
@@ -58,6 +58,10 @@ run `pip-compile` in a docker container to ensure the file is compiled for a
 lambda compatible environment.
 
 ```bash
+# Touch all the files, so lock thinks there's a change:
+touch requirements/*.in
+# Build the tea-dependency-builder container for lambda:
+make tea-dependency-builder
 # Update the pinned requirements files
 make lock
 ```
@@ -143,6 +147,7 @@ container path:
 file:/var/deps/rain-api-core
 ```
 *NOTE: This is a generated file and you should NOT be committing these changes*
+
 3. Add any source files of that dependency to the `REQUIREMENTS_DEPS` in your `Makefile.config`:
 ```makefile
 REQUIREMENTS_DEPS := $(shell find /host/path/to/rain-api-core/rain_api_core/ -name '*.py')
@@ -151,8 +156,8 @@ REQUIREMENTS_DEPS := $(shell find /host/path/to/rain-api-core/rain_api_core/ -na
 Now when you run `make build`, the dependency layer should be correctly rebuilt if any of the
 source files in your local version of the dependency have changed.
 
-
 ## Running Tests
+
 TEA has two types of automated tests. End-to-End tests and unit tests. The End-to-End tests rely on a lot of ASF specific resources to exist in the test environment, so they may be harder to adapt for custom builds.
 
 ### Unit Tests
@@ -168,3 +173,7 @@ source .venv/bin/activate
 # Run the tests
 make test
 ```
+
+### End-to-End Tests
+
+The [End-to-End Tests](./.github/workflows/test-e2e.yml) is an GitHub Action you can deploy with a workflow_dispatch against your stack. It'll deploy your code to `test`, and run the e2e suite against it. More info in the [workflows README](./.github/workflows/README.md).

@@ -12,7 +12,7 @@ mkdir -p $BUILD_DIR/python
 cd $BUILD_DIR/python || exit
 
 echo "Installing ${REQUIREMENTS_FILE}"
-python3.8 -m pip install \
+python3 -m pip install \
   --upgrade \
   -r "$REQUIREMENTS_FILE" \
   --target $BUILD_DIR/python \
@@ -22,7 +22,6 @@ python3.8 -m pip install \
 rm -rf ./*.dist-info
 rm -rf docutils
 rm -rf click chalice/cli # cli in lambda? No way!
-rm -rf botocore # included with lambda, just takes up space here
 rm -rf pip setuptools wheel easy_install.py
 rm -rf tests
 

@@ -1,20 +1,25 @@
 import base64
 import contextlib
-import importlib
 import io
+import json
+import time
 from unittest import mock
 from urllib.error import HTTPError
 
 import chalice
+import jwt
 import pytest
 import yaml
 from botocore.exceptions import ClientError
 from chalice.test import Client
 from rain_api_core.auth import UserProfile
+from rain_api_core.edl import EdlException, EulaException
 
-MODULE = "lambda.app"
-# Can't import normally because 'lambda' is a reserved word
-app = importlib.import_module(MODULE)
+with mock.patch("rain_api_core.auth.botoclient", autospec=True):
+    from thin_egress_app import app
+
+
+MODULE = "thin_egress_app.app"
 
 
 @pytest.fixture
@@ -32,19 +37,50 @@ def user_profile():
                 "shared_user_group": False,
                 "created_by": "egress_download_app",
                 "app_uid": "egress_download_app",
-                "client_id": "client_id"
+                "client_id": "client_id",
             }
         ],
         token="test_token",
         iat=0,
-        exp=0
+        exp=0,
+    )
+
+
+@pytest.fixture
+def jwt_encoder(private_key):
+    def encode(payload, headers):
+        return jwt.encode(
+            payload,
+            private_key,
+            headers=headers,
+            algorithm="RS256",
+        )
+
+    return encode
+
+
+@pytest.fixture
+def bearer_token(jwt_encoder):
+    return jwt_encoder(
+        {
+            "type": "User",
+            "uid": "test_user",
+            "exp": int(time.time()) + 50_000,
+            "iat": int(time.time()),
+            "iss": "https://uat.urs.earthdata.nasa.gov",
+            "identity_provider": "edl_uat",
+            "acr": "edl",
+            "assurance_level": 3,
+        },
+        headers={"origin": "Earthdata Login", "sig": "edlfakepubkey_uat"},
     )
 
 
 @pytest.fixture
 def _clear_caches():
-    app.get_bc_config_client.cache_clear()
-    app.get_bucket_region_cache.clear()
+    app.get_bc_config_client.cache.clear()
+    app.get_bucket_region.cache.clear()
+    app.RequestAuthorizer._get_profile_and_response_from_bearer.__wrapped__.cache.clear()
 
 
 @pytest.fixture(scope="module")
@@ -70,11 +106,21 @@ def current_request(lambda_context):
 
 
 @pytest.fixture
+def mock_retrieve_secret():
+    with mock.patch(f"{MODULE}.retrieve_secret", autospec=True) as m:
+        m.return_value = {
+            "rsa_pub_key": base64.b64encode(b"pub-key").decode(),
+            "rsa_priv_key": base64.b64encode(b"priv-key").decode(),
+        }
+        yield m
+
+
+@pytest.fixture
 def mock_get_urs_creds():
     with mock.patch(f"{MODULE}.get_urs_creds", autospec=True) as m:
         m.return_value = {
             "UrsId": "stringofseeminglyrandomcharacters",
-            "UrsAuth": "verymuchlongerstringofseeminglyrandomcharacters"
+            "UrsAuth": "verymuchlongerstringofseeminglyrandomcharacters",
         }
         yield m
 
@@ -98,7 +144,7 @@ def mock_make_html_response():
 
 @pytest.fixture
 def mock_request():
-    with mock.patch(f"{MODULE}.request", autospec=True) as m:
+    with mock.patch(f"{MODULE}.urllib.request", autospec=True) as m:
         yield m
 
 
@@ -123,35 +169,51 @@ def test_request_authorizer_no_headers(current_request, mock_get_urs_url):
     assert authorizer.get_success_response_headers() == {}
 
 
-@mock.patch(f"{MODULE}.get_user_from_token", autospec=True)
-@mock.patch(f"{MODULE}.get_new_token_and_profile", autospec=True)
-def test_request_authorizer_bearer_header(mock_get_new_token_and_profile, mock_get_user_from_token, current_request):
+def test_request_authorizer_malformed_header(current_request):
+    current_request.headers = {
+        "Authorization": "token",
+        "x-origin-request-id": "origin_request_id",
+    }
+    authorizer = app.RequestAuthorizer()
+
+    assert authorizer.get_profile() is None
+    response = authorizer.get_error_response()
+    assert response is not None
+    assert response.status_code == 400
+    assert response.body == {
+        "status_code": 400,
+        "error_description": "Malformed Authorization header",
+    }
+
+
+@mock.patch(f"{MODULE}.get_profile_with_jwt_bearer", autospec=True)
+def test_request_authorizer_bearer_header(
+    mock_get_profile_with_jwt_bearer,
+    _clear_caches,
+    current_request,
+):
     current_request.headers = {
         "Authorization": "Bearer token",
-        "x-origin-request-id": "origin_request_id"
+        "x-origin-request-id": "origin_request_id",
     }
     mock_user_profile = mock.Mock()
-    mock_get_new_token_and_profile.return_value = mock_user_profile
-    mock_get_user_from_token.return_value = "user_name"
+    mock_get_profile_with_jwt_bearer.return_value = mock_user_profile
 
     authorizer = app.RequestAuthorizer()
 
     assert authorizer.get_profile() == mock_user_profile
-    mock_get_new_token_and_profile.assert_called_once_with(
-        "user_name",
-        True,
-        aux_headers={
-            "x-request-id": "request_1234",
-            "x-origin-request-id": "origin_request_id"
-        }
-    )
+    mock_get_profile_with_jwt_bearer.assert_called_once_with("token")
 
 
 @mock.patch(f"{MODULE}.do_auth_and_return", autospec=True)
-def test_request_authorizer_basic_header(mock_do_auth_and_return, current_request):
+def test_request_authorizer_basic_header(
+    mock_do_auth_and_return,
+    _clear_caches,
+    current_request,
+):
     current_request.headers = {
         "Authorization": "Basic token",
-        "x-origin-request-id": "origin_request_id"
+        "x-origin-request-id": "origin_request_id",
     }
     mock_response = mock.Mock()
     mock_do_auth_and_return.return_value = mock_response
@@ -162,10 +224,23 @@ def test_request_authorizer_basic_header(mock_do_auth_and_return, current_reques
     assert authorizer.get_error_response() == mock_response
 
 
-@mock.patch(f"{MODULE}.get_user_from_token", autospec=True)
-def test_request_authorizer_bearer_header_eula_error(mock_get_user_from_token, current_request):
+@mock.patch(f"{MODULE}.get_profile_with_jwt_bearer", autospec=True)
+def test_request_authorizer_bearer_header_eula_error(
+    mock_get_profile_with_jwt_bearer,
+    _clear_caches,
+    current_request,
+):
     current_request.headers = {"Authorization": "Bearer token"}
-    mock_get_user_from_token.side_effect = app.EulaException({})
+    mock_get_profile_with_jwt_bearer.side_effect = EulaException(
+        HTTPError("", 403, "Forbidden", {}, None),
+        {
+            "status_code": 403,
+            "error": "invalid_token",
+            "error_description": "EULA Acceptance Failure",
+            "resolution_url": "http://example",
+        },
+        None,
+    )
 
     authorizer = app.RequestAuthorizer()
 
@@ -176,21 +251,27 @@ def test_request_authorizer_bearer_header_eula_error(mock_get_user_from_token, c
     assert response.headers == {}
 
 
-@mock.patch(f"{MODULE}.get_user_from_token", autospec=True)
+@mock.patch(f"{MODULE}.get_profile_with_jwt_bearer", autospec=True)
 def test_request_authorizer_bearer_header_eula_error_browser(
-    mock_get_user_from_token,
+    mock_get_profile_with_jwt_bearer,
     mock_make_html_response,
-    current_request
+    _clear_caches,
+    current_request,
 ):
     current_request.headers = {
         "Authorization": "Bearer token",
-        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
     }
-    mock_get_user_from_token.side_effect = app.EulaException({
+    msg = {
         "status_code": 403,
         "error_description": "EULA Acceptance Failure",
-        "resolution_url": "http://resolution_url"
-    })
+        "resolution_url": "http://resolution_url",
+    }
+    mock_get_profile_with_jwt_bearer.side_effect = EulaException(
+        HTTPError("", 403, "Forbidden", {}, None),
+        msg,
+        None,
+    )
 
     authorizer = app.RequestAuthorizer()
 
@@ -209,59 +290,95 @@ def test_request_authorizer_bearer_header_eula_error_browser(
         },
         {},
         403,
-        "error.html"
+        "error.html",
     )
     assert response.status_code == 403
     assert response.headers == {"Content-Type": "text/html"}
 
 
-@mock.patch(f"{MODULE}.get_user_from_token", autospec=True)
-@mock.patch(f"{MODULE}.get_new_token_and_profile", autospec=True)
+@mock.patch(f"{MODULE}.get_profile_with_jwt_bearer", autospec=True)
 @mock.patch(f"{MODULE}.do_auth_and_return", autospec=True)
-def test_request_authorizer_bearer_header_no_profile(
+def test_request_authorizer_bearer_header_other_error(
     mock_do_auth_and_return,
-    mock_get_new_token_and_profile,
-    mock_get_user_from_token,
-    current_request
+    mock_get_profile_with_jwt_bearer,
+    _clear_caches,
+    current_request,
 ):
     current_request.headers = {
         "Authorization": "Bearer token",
-        "x-origin-request-id": "origin_request_id"
+        "x-origin-request-id": "origin_request_id",
     }
     mock_response = mock.Mock()
     mock_do_auth_and_return.return_value = mock_response
-    mock_get_new_token_and_profile.return_value = False
-    mock_get_user_from_token.return_value = "user_name"
+    mock_get_profile_with_jwt_bearer.side_effect = Exception("test exception")
 
     authorizer = app.RequestAuthorizer()
 
     assert authorizer.get_profile() is None
     assert authorizer.get_error_response() == mock_response
-    mock_get_new_token_and_profile.assert_called_once_with(
-        "user_name",
-        True,
-        aux_headers={
-            "x-request-id": "request_1234",
-            "x-origin-request-id": "origin_request_id"
-        }
-    )
+    mock_get_profile_with_jwt_bearer.assert_called_once_with("token")
     mock_do_auth_and_return.assert_called_once_with(current_request.context)
 
 
-@mock.patch(f"{MODULE}.get_user_from_token", autospec=True)
+@mock.patch(f"{MODULE}.get_profile_with_jwt_bearer", autospec=True)
+def test_request_authorizer_bearer_header_other_edl_error(
+    mock_get_profile_with_jwt_bearer,
+    _clear_caches,
+    current_request,
+):
+    current_request.headers = {"Authorization": "Bearer token"}
+    mock_get_profile_with_jwt_bearer.side_effect = EdlException(
+        HTTPError("", 400, "Bad Request", {}, None),
+        {"error": "invalid_token"},
+        None,
+    )
+
+    authorizer = app.RequestAuthorizer()
+
+    assert authorizer.get_profile() is None
+
+    response = authorizer.get_error_response()
+    assert response.status_code == 400
+    assert response.headers == {}
+
+
 @mock.patch(f"{MODULE}.do_auth_and_return", autospec=True)
 def test_request_authorizer_bearer_header_no_user_id(
     mock_do_auth_and_return,
-    mock_get_user_from_token,
-    current_request
+    _clear_caches,
+    jwt_encoder,
+    current_request,
 ):
+    token = jwt_encoder(
+        payload={},
+        headers={"origin": "Earthdata Login", "sig": "edlfakepubkey_uat"},
+    )
     current_request.headers = {
-        "Authorization": "Bearer token",
-        "x-origin-request-id": "origin_request_id"
+        "Authorization": f"Bearer {token}",
+        "x-origin-request-id": "origin_request_id",
     }
     mock_response = mock.Mock()
     mock_do_auth_and_return.return_value = mock_response
-    mock_get_user_from_token.return_value = None
+
+    authorizer = app.RequestAuthorizer()
+
+    assert authorizer.get_profile() is None
+    assert authorizer.get_error_response() == mock_response
+    mock_do_auth_and_return.assert_called_once_with(current_request.context)
+
+
+@mock.patch(f"{MODULE}.do_auth_and_return", autospec=True)
+def test_request_authorizer_bearer_header_invalid_token(
+    mock_do_auth_and_return,
+    _clear_caches,
+    current_request,
+):
+    current_request.headers = {
+        "Authorization": "Bearer token",
+        "x-origin-request-id": "origin_request_id",
+    }
+    mock_response = mock.Mock()
+    mock_do_auth_and_return.return_value = mock_response
 
     authorizer = app.RequestAuthorizer()
 
@@ -288,7 +405,10 @@ def test_get_aux_request_headers(current_request):
     assert app.get_aux_request_headers() == {"x-request-id": "request_1234"}
 
     current_request.headers = {"x-origin-request-id": "1234"}
-    assert app.get_aux_request_headers() == {"x-request-id": "request_1234", "x-origin-request-id": "1234"}
+    assert app.get_aux_request_headers() == {
+        "x-request-id": "request_1234",
+        "x-origin-request-id": "1234",
+    }
 
 
 def test_check_for_browser():
@@ -305,36 +425,69 @@ def test_check_for_browser():
     assert app.check_for_browser({"user-agent": "Not a valid user agent"}) is False
 
 
-def test_get_user_from_token(mock_request, mock_get_urs_creds, current_request):
+def test_get_profile_with_jwt_bearer(
+    mock_request,
+    mock_get_urs_creds,
+    bearer_token,
+    current_request,
+):
     del current_request
 
-    payload = '{"uid": "user_name"}'
-    mock_response = mock.Mock()
-    mock_response.read.return_value = payload
+    payload = json.dumps(
+        {
+            "uid": "test_user",
+            "user_groups": [],
+            "first_name": "John",
+            "last_name": "Smith",
+            "email_address": "j.smith@email.com",
+        }
+    )
+    mock_response = mock.MagicMock()
+    with mock_response as mock_f:
+        mock_f.read.return_value = payload
     mock_response.code = 200
     mock_request.urlopen.return_value = mock_response
 
-    assert app.get_user_from_token("token") == "user_name"
+    profile = app.get_profile_with_jwt_bearer(bearer_token)
+    assert profile.user_id == "test_user"
+    assert profile.token == bearer_token
     mock_get_urs_creds.assert_called_once()
 
 
-def test_get_user_from_token_eula_error(mock_request, mock_get_urs_creds, current_request):
+def test_get_profile_with_jwt_bearer_eula_error(
+    mock_request,
+    mock_get_urs_creds,
+    bearer_token,
+    current_request,
+):
     del current_request
 
     payload = """{
         "status_code": 403,
+        "error": "invalid_token",
         "error_description": "EULA Acceptance Failure",
         "resolution_url": "http://uat.urs.earthdata.nasa.gov/approve_app?client_id=asdf"
     }
     """
-    mock_request.urlopen.side_effect = HTTPError("", 403, "Forbidden", {}, io.StringIO(payload))
+    mock_request.urlopen.side_effect = HTTPError(
+        "",
+        403,
+        "Forbidden",
+        {},
+        io.StringIO(payload),
+    )
 
-    with pytest.raises(app.EulaException):
-        app.get_user_from_token("token")
+    with pytest.raises(EulaException):
+        app.get_profile_with_jwt_bearer(bearer_token)
     mock_get_urs_creds.assert_called_once()
 
 
-def test_get_user_from_token_other_error(mock_request, mock_get_urs_creds, current_request):
+def test_get_profile_with_jwt_bearer_other_error(
+    mock_request,
+    mock_get_urs_creds,
+    bearer_token,
+    current_request,
+):
     del current_request
 
     payload = """{
@@ -343,19 +496,39 @@ def test_get_user_from_token_other_error(mock_request, mock_get_urs_creds, curre
         "error_description": "some error description"
     }
     """
-    mock_request.urlopen.side_effect = HTTPError("", 401, "Bad Request", {}, io.StringIO(payload))
+    mock_request.urlopen.side_effect = HTTPError(
+        "",
+        401,
+        "Bad Request",
+        {},
+        io.StringIO(payload),
+    )
 
-    assert app.get_user_from_token("token") is None
+    with pytest.raises(EdlException):
+        assert app.get_profile_with_jwt_bearer(bearer_token)
     mock_get_urs_creds.assert_called_once()
 
 
 @pytest.mark.parametrize("code", (200, 403, 500))
-def test_get_user_from_token_json_error(mock_request, mock_get_urs_creds, current_request, code):
+def test_get_profile_with_jwt_bearer_json_error(
+    mock_request,
+    mock_get_urs_creds,
+    bearer_token,
+    current_request,
+    code,
+):
     del current_request
 
-    mock_request.urlopen.side_effect = HTTPError("", code, "Message", {}, io.StringIO("not valid json"))
+    mock_request.urlopen.side_effect = HTTPError(
+        "",
+        code,
+        "Message",
+        {},
+        io.StringIO("not valid json"),
+    )
 
-    assert app.get_user_from_token("token") is None
+    with pytest.raises(EdlException):
+        assert app.get_profile_with_jwt_bearer(bearer_token) is not None
     mock_get_urs_creds.assert_called_once()
 
 
@@ -372,8 +545,8 @@ def test_cumulus_log_message(current_request):
 
 
 @mock.patch(f"{MODULE}.get_yaml_file", autospec=True)
-def test_restore_bucket_vars(mock_get_yaml_file, resources):
-    with resources.open("bucket_map_example.yaml") as f:
+def test_restore_bucket_vars(mock_get_yaml_file, data_path):
+    with open(data_path / "bucket_map_example.yaml") as f:
         buckets = yaml.full_load(f)
 
     mock_get_yaml_file.return_value = buckets
@@ -382,6 +555,28 @@ def test_restore_bucket_vars(mock_get_yaml_file, resources):
     app.restore_bucket_vars()
 
     assert app.b_map.bucket_map == buckets
+
+
+@mock.patch(f"{MODULE}.get_yaml_file", autospec=True)
+def test_restore_bucket_vars_iam_compatibility_error(
+    mock_get_yaml_file,
+    monkeypatch,
+):
+    mock_get_yaml_file.return_value = {
+        "PATH": "bucket",
+        "PRIVATE_BUCKETS": {
+            "bucket/prefix/": ["group"],
+        },
+    }
+
+    app.b_map = None
+    monkeypatch.setenv("ENABLE_S3_CREDENTIALS_ENDPOINT", "False")
+    app.restore_bucket_vars()
+
+    app.b_map = None
+    monkeypatch.setenv("ENABLE_S3_CREDENTIALS_ENDPOINT", "True")
+    with pytest.raises(ValueError, match="Invalid prefix permissions"):
+        app.restore_bucket_vars()
 
 
 @mock.patch(f"{MODULE}.get_urs_url", autospec=True)
@@ -406,7 +601,7 @@ def test_do_auth_and_return(mock_get_urs_url, monkeypatch):
     assert response.headers == {"Location": "%2Fsome%2Fpath"}
 
 
-def test_send_cors_header(current_request, monkeypatch):
+def test_add_cors_headers(current_request, monkeypatch):
     current_request.headers = {}
     headers = {"foo": "bar"}
     app.add_cors_headers(headers)
@@ -420,7 +615,7 @@ def test_send_cors_header(current_request, monkeypatch):
     assert headers == {
         "foo": "bar",
         "Access-Control-Allow-Origin": "NULL",
-        "Access-Control-Allow-Credentials": "true"
+        "Access-Control-Allow-Credentials": "true",
     }
 
     current_request.headers = {"origin": "foo.example.com"}
@@ -429,13 +624,69 @@ def test_send_cors_header(current_request, monkeypatch):
     assert headers == {
         "foo": "bar",
         "Access-Control-Allow-Origin": "foo.example.com",
-        "Access-Control-Allow-Credentials": "true"
+        "Access-Control-Allow-Credentials": "true",
     }
 
     current_request.headers = {"origin": "foo.bar.com"}
     headers = {"foo": "bar"}
     app.add_cors_headers(headers)
     assert headers == {"foo": "bar"}
+
+
+def test_add_cors_headers_allowed_cors_origins(current_request, monkeypatch):
+    # Trailing comma catches a potential empty element after the split:
+    monkeypatch.setenv("ALLOWED_CORS_ORIGINS", "https://search.asf.alaska.edu, https://other.example.com,")
+
+    current_request.headers = {"origin": "https://search.asf.alaska.edu"}
+    headers = {}
+    app.add_cors_headers(headers)
+    assert headers == {
+        "Access-Control-Allow-Origin": "https://search.asf.alaska.edu",
+        "Access-Control-Allow-Credentials": "true",
+    }
+
+    current_request.headers = {"origin": "https://evil.asf.alaska.edu"}
+    headers = {}
+    app.add_cors_headers(headers)
+    assert headers == {}
+
+
+@pytest.mark.parametrize(
+    ("origin", "expected"),
+    (
+        ("https://search.asf.alaska.edu", True),
+        ("https://search-test.asf.alaska.edu", True),
+        ("https://deeply.nested.asf.alaska.edu", True),
+        # The wildcard covers subdomains only, not the domain itself
+        ("https://asf.alaska.edu", False),
+        # A lookalike domain anyone could register
+        ("https://evilasf.alaska.edu", False),
+        ("https://asf.alaska.edu.example.com", False),
+        # Scheme and port must match exactly
+        ("http://search.asf.alaska.edu", False),
+        ("https://search.asf.alaska.edu:8443", False),
+        ("null", False),
+    ),
+)
+def test_origin_matches_wildcard(origin, expected):
+    assert app.origin_matches(origin, "https://*.asf.alaska.edu") is expected
+
+
+def test_origin_matches_exact():
+    assert app.origin_matches("https://search.asf.alaska.edu", "https://search.asf.alaska.edu") is True
+    assert app.origin_matches("https://other.asf.alaska.edu", "https://search.asf.alaska.edu") is False
+
+
+def test_add_cors_headers_wildcard_origin(current_request, monkeypatch):
+    monkeypatch.setenv("ALLOWED_CORS_ORIGINS", "https://*.asf.alaska.edu")
+
+    current_request.headers = {"origin": "https://search.asf.alaska.edu"}
+    headers = {}
+    app.add_cors_headers(headers)
+    assert headers == {
+        "Access-Control-Allow-Origin": "https://search.asf.alaska.edu",
+        "Access-Control-Allow-Credentials": "true",
+    }
 
 
 def test_make_redirect(current_request):
@@ -454,13 +705,20 @@ def test_make_redirect(current_request):
 
 def test_make_html_response(monkeypatch):
     mock_render = mock.Mock(return_value="<html></html>")
-    monkeypatch.setattr("lambda.app.TEMPLATE_MANAGER.render", mock_render)
+    monkeypatch.setattr(f"{MODULE}.TEMPLATE_MANAGER.render", mock_render)
 
     response = app.make_html_response({"foo": "bar"}, {"baz": "qux"})
     assert response.body == "<html></html>"
     assert response.status_code == 200
     assert response.headers == {"Content-Type": "text/html", "baz": "qux"}
-    mock_render.assert_called_once_with("root.html", {"STAGE": "DEV", "status_code": 200, "foo": "bar"})
+    mock_render.assert_called_once_with(
+        "root.html",
+        {
+            "STAGE": "DEV",
+            "status_code": 200,
+            "foo": "bar",
+        },
+    )
     mock_render.reset_mock()
 
     monkeypatch.setenv("DOMAIN_NAME", "example.com")
@@ -468,7 +726,13 @@ def test_make_html_response(monkeypatch):
     assert response.body == "<html></html>"
     assert response.status_code == 301
     assert response.headers == {"Content-Type": "text/html"}
-    mock_render.assert_called_once_with("redirect.html", {"STAGE": None, "status_code": 301})
+    mock_render.assert_called_once_with(
+        "redirect.html",
+        {
+            "STAGE": None,
+            "status_code": 301,
+        },
+    )
 
 
 def test_get_bcconfig(monkeypatch):
@@ -477,7 +741,7 @@ def test_get_bcconfig(monkeypatch):
         "s3": {"addressing_style": "path"},
         "connect_timeout": 600,
         "read_timeout": 600,
-        "retries": {"max_attempts": 10}
+        "retries": {"max_attempts": 10},
     }
 
     monkeypatch.setenv("S3_SIGNATURE_VERSION", "some_s3_signature")
@@ -487,7 +751,7 @@ def test_get_bcconfig(monkeypatch):
         "connect_timeout": 600,
         "read_timeout": 600,
         "retries": {"max_attempts": 10},
-        "signature_version": "some_s3_signature"
+        "signature_version": "some_s3_signature",
     }
 
     monkeypatch.setenv("S3_SIGNATURE_VERSION", "")
@@ -496,13 +760,15 @@ def test_get_bcconfig(monkeypatch):
         "s3": {"addressing_style": "path"},
         "connect_timeout": 600,
         "read_timeout": 600,
-        "retries": {"max_attempts": 10}
+        "retries": {"max_attempts": 10},
     }
 
 
 def test_get_bucket_region():
     session = mock.Mock()
-    session.client().get_bucket_location.return_value = {"LocationConstraint": "us-west-2"}
+    session.client().get_bucket_location.return_value = {
+        "LocationConstraint": "us-west-2",
+    }
     assert app.get_bucket_region(session, "bucketname") == "us-west-2"
 
     session.client.side_effect = ClientError({}, "bar")
@@ -512,7 +778,9 @@ def test_get_bucket_region():
 
 def test_get_bucket_region_cached(_clear_caches):
     session = mock.Mock()
-    session.client().get_bucket_location.return_value = {"LocationConstraint": "us-west-2"}
+    session.client().get_bucket_location.return_value = {
+        "LocationConstraint": "us-west-2",
+    }
     assert app.get_bucket_region(session, "bucketname") == "us-west-2"
     assert app.get_bucket_region(session, "bucketname") == "us-west-2"
     assert app.get_bucket_region(session, "bucketname") == "us-west-2"
@@ -538,6 +806,7 @@ def test_get_user_ip(current_request):
 @mock.patch(f"{MODULE}.get_role_creds", autospec=True)
 @mock.patch(f"{MODULE}.get_role_session", autospec=True)
 @mock.patch(f"{MODULE}.get_presigned_url", autospec=True)
+@mock.patch(f"{MODULE}.b_map", None)
 def test_try_download_from_bucket(
     mock_get_presigned_url,
     mock_get_role_session,
@@ -545,7 +814,7 @@ def test_try_download_from_bucket(
     mock_check_in_region_request,
     current_request,
     monkeypatch,
-    user_profile
+    user_profile,
 ):
     monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
     monkeypatch.setenv("CORS_ORIGIN", "example.com")
@@ -557,7 +826,13 @@ def test_try_download_from_bucket(
     client.get_bucket_location.return_value = {"LocationConstraint": "us-east-1"}
     client.head_object.return_value = {"ContentLength": 2048}
 
-    response = app.try_download_from_bucket("somebucket", "somefile", user_profile, {})
+    response = app.try_download_from_bucket(
+        "somebucket",
+        "somefile",
+        user_profile,
+        {},
+        api_request_uuid=None,
+    )
     client.head_object.assert_called_once()
     assert response.body == ""
     assert response.status_code == 303
@@ -565,7 +840,7 @@ def test_try_download_from_bucket(
         "Location": presigned_url,
         "Cache-Control": "private, max-age=2540",
         "Access-Control-Allow-Origin": "example.com",
-        "Access-Control-Allow-Credentials": "true"
+        "Access-Control-Allow-Credentials": "true",
     }
     mock_check_in_region_request.assert_called_once()
 
@@ -574,7 +849,13 @@ def test_try_download_from_bucket(
     monkeypatch.setenv("AWS_DEFAULT_REGION", "us-west-2")
     client.head_object.reset_mock()
 
-    response = app.try_download_from_bucket("somebucket", "somefile", user_profile, "not a dict")
+    response = app.try_download_from_bucket(
+        "somebucket",
+        "somefile",
+        user_profile,
+        "not a dict",
+        api_request_uuid=None,
+    )
     client.head_object.assert_not_called()
     assert response.body == ""
     assert response.status_code == 303
@@ -582,7 +863,7 @@ def test_try_download_from_bucket(
         "Location": presigned_url,
         "Cache-Control": "private, max-age=2540",
         "Access-Control-Allow-Origin": "example.com",
-        "Access-Control-Allow-Credentials": "true"
+        "Access-Control-Allow-Credentials": "true",
     }
 
 
@@ -596,14 +877,14 @@ def test_try_download_from_bucket_client_error(
     mock_make_html_response,
     current_request,
     _clear_caches,
-    user_profile
+    user_profile,
 ):
     del current_request
 
     mock_get_role_creds.return_value = (mock.Mock(), 1000)
     mock_get_role_session().client.side_effect = ClientError({}, "bar")
 
-    app.try_download_from_bucket("somebucket", "somefile", user_profile, {})
+    app.try_download_from_bucket("somebucket", "somefile", user_profile, {}, None)
     mock_make_html_response.assert_called_once_with(
         {
             "contentstring": "There was a problem accessing download data.",
@@ -612,7 +893,7 @@ def test_try_download_from_bucket_client_error(
         },
         {},
         400,
-        "error.html"
+        "error.html",
     )
     mock_check_in_region_request.assert_called_once()
 
@@ -629,7 +910,7 @@ def test_try_download_from_bucket_not_found(
     mock_make_html_response,
     current_request,
     monkeypatch,
-    user_profile
+    user_profile,
 ):
     del current_request
 
@@ -637,10 +918,10 @@ def test_try_download_from_bucket_not_found(
     mock_get_role_creds.return_value = (mock.Mock(), 1000)
     mock_get_bc_config_client(None).head_object.side_effect = ClientError(
         {"ResponseMetadata": {"HTTPStatusCode": 404}},
-        "bar"
+        "bar",
     )
 
-    app.try_download_from_bucket("somebucket", "somefile", user_profile, {})
+    app.try_download_from_bucket("somebucket", "somefile", user_profile, {}, None)
     mock_make_html_response.assert_called_once_with(
         {
             "contentstring": "Could not find requested data.",
@@ -649,7 +930,7 @@ def test_try_download_from_bucket_not_found(
         },
         {},
         404,
-        "error.html"
+        "error.html",
     )
     mock_get_role_creds.assert_called_once()
     mock_get_role_session.assert_called_once()
@@ -667,7 +948,7 @@ def test_try_download_from_bucket_invalid_range(
     mock_check_in_region_request,
     current_request,
     monkeypatch,
-    user_profile
+    user_profile,
 ):
     del current_request
 
@@ -675,10 +956,16 @@ def test_try_download_from_bucket_invalid_range(
     mock_get_role_creds.return_value = (mock.Mock(), 1000)
     mock_get_bc_config_client(None).head_object.side_effect = ClientError(
         {"ResponseMetadata": {"HTTPStatusCode": 416}},
-        "bar"
+        "bar",
     )
 
-    response = app.try_download_from_bucket("somebucket", "somefile", user_profile, {})
+    response = app.try_download_from_bucket(
+        "somebucket",
+        "somefile",
+        user_profile,
+        {},
+        None,
+    )
     assert response.body == "Invalid Range"
     assert response.status_code == 416
     assert response.headers == {}
@@ -687,15 +974,10 @@ def test_try_download_from_bucket_invalid_range(
     mock_check_in_region_request.assert_called_once()
 
 
-@mock.patch(f"{MODULE}.JWT_COOKIE_NAME", "asf-cookie")
-def test_get_jwt_field():
-    assert app.get_jwt_field({"asf-cookie": {"foo": "bar"}}, "foo") == "bar"
-    assert app.get_jwt_field({"asf-cookie": {}}, "foo") is None
-    assert app.get_jwt_field({}, "foo") is None
-
-
 @mock.patch(f"{MODULE}.get_urs_url", autospec=True)
-def test_root(mock_get_urs_url, mock_make_html_response, client):
+def test_root(mock_get_urs_url, mock_retrieve_secret, mock_make_html_response, client):
+    del mock_retrieve_secret
+
     urs_url = "urs.example.com"
     mock_get_urs_url.return_value = urs_url
 
@@ -704,26 +986,32 @@ def test_root(mock_get_urs_url, mock_make_html_response, client):
     mock_make_html_response.assert_called_once_with(
         {
             "title": "Welcome",
-            "URS_URL": "urs.example.com"
+            "URS_URL": "urs.example.com",
         },
         {"Content-Type": "text/html"},
         200,
-        "root.html"
+        "root.html",
     )
 
 
 @mock.patch(f"{MODULE}.get_urs_url", autospec=True)
 @mock.patch(f"{MODULE}.JwtManager.get_profile_from_headers", autospec=True)
+@mock.patch(f"{MODULE}.SESSION_MANAGER.is_session_revoked", autospec=True)
 def test_root_with_login(
+    mock_is_session_revoked,
     mock_get_profile,
     mock_get_urs_url,
+    mock_retrieve_secret,
     mock_make_html_response,
     monkeypatch,
     client,
-    user_profile
+    user_profile,
 ):
+    del mock_retrieve_secret
+
     monkeypatch.setenv("MATURITY", "DEV")
     mock_get_profile.return_value = user_profile
+    mock_is_session_revoked.return_value = False
 
     client.http.get("/")
 
@@ -742,19 +1030,19 @@ def test_root_with_login(
                         "shared_user_group": False,
                         "created_by": "egress_download_app",
                         "app_uid": "egress_download_app",
-                        "client_id": "client_id"
+                        "client_id": "client_id",
                     }
                 ],
                 "first_name": "John",
                 "last_name": "Smith",
                 "email": "j.smith@email.com",
                 "iat": 0,
-                "exp": 0
-            }
+                "exp": 0,
+            },
         },
         {"Content-Type": "text/html"},
         200,
-        "root.html"
+        "root.html",
     )
 
     # There is no profile
@@ -769,24 +1057,32 @@ def test_root_with_login(
         {"title": "Welcome", "URS_URL": "urs_url"},
         {"Content-Type": "text/html"},
         200,
-        "root.html"
+        "root.html",
     )
 
 
 @mock.patch(f"{MODULE}.get_urs_url", autospec=True)
 @mock.patch(f"{MODULE}.JwtManager.get_header_to_set_auth_cookie", autospec=True)
 @mock.patch(f"{MODULE}.JwtManager.get_profile_from_headers", autospec=True)
+@mock.patch(f"{MODULE}.SESSION_MANAGER.is_session_revoked", autospec=True)
+@mock.patch(f"{MODULE}.SESSION_MANAGER.revoke_session", autospec=True)
 @mock.patch(f"{MODULE}.JWT_COOKIE_NAME", "asf-cookie")
 def test_logout(
+    mock_revoke_session,
+    mock_is_session_revoked,
     mock_get_profile,
     mock_get_header_to_set_auth_cookie,
     mock_get_urs_url,
+    mock_retrieve_secret,
     mock_make_html_response,
     user_profile,
-    client
+    client,
 ):
+    del mock_retrieve_secret
+
     mock_get_urs_url.return_value = "urs_url"
     mock_get_profile.return_value = user_profile
+    mock_is_session_revoked.return_value = False
     mock_get_header_to_set_auth_cookie.return_value = {"asf-cookie": {}}
 
     client.http.get("/logout")
@@ -795,16 +1091,19 @@ def test_logout(
         {
             "title": "Logged Out",
             "URS_URL": "urs_url",
-            "contentstring": "You are logged out."
+            "contentstring": "You are logged out.",
         },
         {"Content-Type": "text/html", "asf-cookie": {}},
         200,
-        "root.html"
+        "root.html",
     )
+    mock_revoke_session.assert_called_once_with(user_profile)
 
 
 @mock.patch(f"{MODULE}.do_login", autospec=True)
-def test_login(mock_do_login, client):
+def test_login(mock_do_login, mock_retrieve_secret, client):
+    del mock_retrieve_secret
+
     mock_do_login.return_value = (301, {"foo": "bar"}, {"baz": "qux"})
 
     response = client.http.get("/login")
@@ -813,12 +1112,19 @@ def test_login(mock_do_login, client):
     assert response.status_code == 301
     assert response.headers == {
         "x-request-id": app.app.lambda_context.aws_request_id,
-        "baz": "qux"
+        "baz": "qux",
     }
 
 
 @mock.patch(f"{MODULE}.do_login", autospec=True)
-def test_login_error(mock_do_login, mock_make_html_response, client):
+def test_login_error(
+    mock_do_login,
+    mock_retrieve_secret,
+    mock_make_html_response,
+    client,
+):
+    del mock_retrieve_secret
+
     mock_do_login.side_effect = ClientError({}, "foo")
 
     response = client.http.get("/login")
@@ -828,15 +1134,17 @@ def test_login_error(mock_do_login, mock_make_html_response, client):
         {
             "contentstring": "Client Error occurred. ",
             "title": "Client Error",
-            "requestid": app.app.lambda_context.aws_request_id
+            "requestid": app.app.lambda_context.aws_request_id,
         },
         {},
         500,
-        "error.html"
+        "error.html",
     )
 
 
-def test_version(monkeypatch, client):
+def test_version(mock_retrieve_secret, monkeypatch, client):
+    del mock_retrieve_secret
+
     response = client.http.get("/version")
 
     assert response.json_body == {"version_id": "<BUILD_ID>"}
@@ -845,67 +1153,103 @@ def test_version(monkeypatch, client):
     monkeypatch.setenv("BUMP", "bump_version")
     response = client.http.get("/version")
 
-    assert response.json_body == {"version_id": "<BUILD_ID>", "last_flush": "bump_version"}
+    assert response.json_body == {
+        "version_id": "<BUILD_ID>",
+        "last_flush": "bump_version",
+    }
     assert response.status_code == 200
 
 
 @mock.patch(f"{MODULE}.get_yaml_file", autospec=True)
-def test_locate(mock_get_yaml_file, resources, client):
-    with resources.open("bucket_map_example.yaml") as f:
+@mock.patch(f"{MODULE}.b_map", None)
+def test_locate(
+    mock_get_yaml_file,
+    mock_retrieve_secret,
+    data_path,
+    monkeypatch,
+    client,
+):
+    del mock_retrieve_secret
+
+    with open(data_path / "bucket_map_example.yaml") as f:
         mock_get_yaml_file.return_value = yaml.full_load(f)
 
+    monkeypatch.setenv("BUCKETNAME_PREFIX", "")
+
     response = client.http.get("/locate?bucket_name=pa-dt1")
-    assert response.json_body == ["DATA-TYPE-1/PLATFORM-A"]
     assert response.status_code == 200
+    assert response.json_body == ["DATA-TYPE-1/PLATFORM-A"]
 
     response = client.http.get("/locate?bucket_name=nonexistent")
-    assert response.body == b"No route defined for nonexistent"
     assert response.status_code == 404
+    assert response.body == b"No route defined for nonexistent"
 
 
-def test_locate_missing_bucket(client):
-    for req in ("/locate", "/locate?foo=bar"):
-        response = client.http.get(req)
-        assert response.body == b'Required "bucket_name" query paramater not specified'
-        assert response.status_code == 400
-        assert response.headers == {
-            "x-request-id": app.app.lambda_context.aws_request_id,
-            "Content-Type": "text/plain"
-        }
+@mock.patch(f"{MODULE}.get_yaml_file", autospec=True)
+@mock.patch(f"{MODULE}.b_map", None)
+def test_locate_old_style_bucket_map(
+    mock_get_yaml_file,
+    mock_retrieve_secret,
+    data_path,
+    monkeypatch,
+    client,
+):
+    del mock_retrieve_secret
+
+    with open(data_path / "old_style_bucket_map_example.yaml") as f:
+        mock_get_yaml_file.return_value = yaml.full_load(f)
+
+    monkeypatch.setenv("BUCKETNAME_PREFIX", "")
+
+    response = client.http.get("/locate?bucket_name=pa-dt1")
+    assert response.status_code == 200
+    assert response.json_body == ["DATA-TYPE-1/PLATFORM-A"]
+
+    response = client.http.get("/locate?bucket_name=nonexistent")
+    assert response.status_code == 404
+    assert response.body == b"No route defined for nonexistent"
 
 
-def test_collapse_bucket_configuration():
-    bucket_map = {
-        "foo": "bar",
-        "key1": {
-            "key2": {
-                "bucket": "bucket1"
-            }
-        },
-        "bucket": {
-            "bucket": "bucket2"
-        },
-        "key3": {
-            "bucket": {
-                "bucket": {
-                    "bucket": "bucket3"
-                }
-            }
-        }
-    }
-    app.collapse_bucket_configuration(bucket_map)
+@mock.patch(f"{MODULE}.get_yaml_file", autospec=True)
+@mock.patch(f"{MODULE}.b_map", None)
+def test_locate_bucket_name_prefix(
+    mock_get_yaml_file,
+    mock_retrieve_secret,
+    data_path,
+    monkeypatch,
+    client,
+):
+    del mock_retrieve_secret
 
-    assert bucket_map == {
-        "foo": "bar",
-        "key1": {
-            "key2": "bucket1"
-        },
-        "bucket": "bucket2",
-        "key3": {
-            "bucket": {
-                "bucket": "bucket3"
-            }
-        }
+    with open(data_path / "bucket_map_example.yaml") as f:
+        mock_get_yaml_file.return_value = yaml.full_load(f)
+
+    monkeypatch.setenv("BUCKETNAME_PREFIX", "bucket-prefix-")
+
+    response = client.http.get("/locate?bucket_name=bucket-prefix-pa-dt1")
+    assert response.status_code == 200
+    assert response.json_body == ["DATA-TYPE-1/PLATFORM-A"]
+
+    response = client.http.get("/locate?bucket_name=pa-dt1")
+    assert response.status_code == 404
+    assert response.body == b"No route defined for pa-dt1"
+
+    response = client.http.get("/locate?bucket_name=nonexistent")
+    assert response.status_code == 404
+    assert response.body == b"No route defined for nonexistent"
+
+
+@pytest.mark.parametrize("req", ("/locate", "/locate?foo=bar"))
+@mock.patch(f"{MODULE}.b_map", None)
+def test_locate_missing_bucket(mock_retrieve_secret, client, req):
+    del mock_retrieve_secret
+
+    response = client.http.get(req)
+    assert response.body == b'Required "bucket_name" query paramater not specified'
+    assert response.status_code == 400
+    assert response.headers == {
+        "x-request-id": app.app.lambda_context.aws_request_id,
+        "Content-Type": "text/plain",
     }
 
 
@@ -944,7 +1288,12 @@ def test_get_bc_config_client_cached(mock_get_new_session_client):
 @mock.patch(f"{MODULE}.JwtManager.get_profile_from_headers", autospec=True)
 @mock.patch(f"{MODULE}.get_bc_config_client", autospec=True)
 @mock.patch(f"{MODULE}.JWT_COOKIE_NAME", "asf-cookie")
-def test_get_data_dl_s3_client(mock_get_bc_config_client, mock_get_profile, user_profile, current_request):
+def test_get_data_dl_s3_client(
+    mock_get_bc_config_client,
+    mock_get_profile,
+    user_profile,
+    current_request,
+):
     mock_get_profile.return_value = user_profile
     user_profile.user_id = "username"
 
@@ -962,7 +1311,7 @@ def test_try_download_head(
     mock_get_role_creds,
     mock_get_data_dl_s3_client,
     current_request,
-    monkeypatch
+    monkeypatch,
 ):
     monkeypatch.setenv("CORS_ORIGIN", "example.com")
     current_request.headers = {"origin": "example.com"}
@@ -977,7 +1326,7 @@ def test_try_download_head(
     assert response.headers == {
         "Location": presigned_url,
         "Access-Control-Allow-Origin": "example.com",
-        "Access-Control-Allow-Credentials": "true"
+        "Access-Control-Allow-Credentials": "true",
     }
     mock_get_data_dl_s3_client.assert_called_once()
     mock_get_role_creds.assert_called_once()
@@ -989,7 +1338,7 @@ def test_try_download_head_error(
     mock_get_data_dl_s3_client,
     current_request,
     monkeypatch,
-    mock_make_html_response
+    mock_make_html_response,
 ):
     monkeypatch.setenv("CORS_ORIGIN", "example.com")
     current_request.headers = {"origin": "example.com"}
@@ -1001,20 +1350,64 @@ def test_try_download_head_error(
         {
             "contentstring": "File not found",
             "title": "File not found",
-            "requestid": "request_1234"
+            "requestid": "request_1234",
         },
         {},
         404,
-        "error.html"
+        "error.html",
     )
+
+
+@mock.patch(f"{MODULE}.b_map", None)
+def test_dynamic_url_options(current_request, monkeypatch):
+    monkeypatch.setenv("CORS_ORIGIN", "example.com")
+    current_request.headers = {
+        "origin": "example.com",
+        "access-control-request-method": "GET",
+    }
+
+    current_request.uri_params = {"proxy": "DATA-TYPE-1/PLATFORM-A/OBJECT_1"}
+
+    # Can't use the chalice test client here as it doesn't seem to understand the `{proxy+}` route
+    response = app.dynamic_url_options()
+
+    assert response.body == ""
+    assert response.status_code == 204
+    assert response.headers == {
+        "Access-Control-Allow-Origin": "example.com",
+        "Access-Control-Allow-Credentials": "true",
+        "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+        "Access-Control-Allow-Headers": "Authorization, Origin, X-Requested-With",
+    }
+
+
+@mock.patch(f"{MODULE}.b_map", None)
+def test_dynamic_url_options_error(current_request):
+    current_request.uri_params = {"proxy": "DATA-TYPE-1/PLATFORM-A/OBJECT_1"}
+
+    # Can't use the chalice test client here as it doesn't seem to understand the `{proxy+}` route
+    response = app.dynamic_url_options()
+
+    assert response.body == "Method Not Allowed"
+    assert response.status_code == 405
+    assert response.headers == {}
 
 
 @mock.patch(f"{MODULE}.get_yaml_file", autospec=True)
 @mock.patch(f"{MODULE}.try_download_head", autospec=True)
 @mock.patch(f"{MODULE}.b_map", None)
-def test_dynamic_url_head(mock_try_download_head, mock_get_yaml_file, resources, current_request):
-    mock_try_download_head.return_value = chalice.Response(body="Mock response", headers={}, status_code=200)
-    with resources.open("bucket_map_example.yaml") as f:
+def test_dynamic_url_head(
+    mock_try_download_head,
+    mock_get_yaml_file,
+    data_path,
+    current_request,
+):
+    mock_try_download_head.return_value = chalice.Response(
+        body="Mock response",
+        headers={},
+        status_code=200,
+    )
+    with open(data_path / "bucket_map_example.yaml") as f:
         mock_get_yaml_file.return_value = yaml.full_load(f)
 
     current_request.uri_params = {"proxy": "DATA-TYPE-1/PLATFORM-A/OBJECT_1"}
@@ -1030,8 +1423,13 @@ def test_dynamic_url_head(mock_try_download_head, mock_get_yaml_file, resources,
 
 @mock.patch(f"{MODULE}.get_yaml_file", autospec=True)
 @mock.patch(f"{MODULE}.b_map", None)
-def test_dynamic_url_head_bad_bucket(mock_get_yaml_file, mock_make_html_response, resources, current_request):
-    with resources.open("bucket_map_example.yaml") as f:
+def test_dynamic_url_head_bad_bucket(
+    mock_get_yaml_file,
+    mock_make_html_response,
+    data_path,
+    current_request,
+):
+    with open(data_path / "bucket_map_example.yaml") as f:
         mock_get_yaml_file.return_value = yaml.full_load(f)
 
     current_request.uri_params = {"proxy": "DATA-TYPE-1/NONEXISTENT/OBJECT_1"}
@@ -1043,11 +1441,11 @@ def test_dynamic_url_head_bad_bucket(mock_get_yaml_file, mock_make_html_response
         {
             "contentstring": "Bucket not available",
             "title": "Bucket not available",
-            "requestid": "request_1234"
+            "requestid": "request_1234",
         },
         {},
         404,
-        "error.html"
+        "error.html",
     )
     assert response.body == "Mock response"
     assert response.status_code == 404
@@ -1068,26 +1466,31 @@ def test_dynamic_url_head_missing_proxy(mock_get_yaml_file, current_request):
 
 
 @mock.patch(f"{MODULE}.get_yaml_file", autospec=True)
+@mock.patch(f"{MODULE}.get_api_request_uuid", autospec=True)
 @mock.patch(f"{MODULE}.try_download_from_bucket", autospec=True)
 @mock.patch(f"{MODULE}.JwtManager.get_profile_from_headers", autospec=True)
+@mock.patch(f"{MODULE}.SESSION_MANAGER.is_session_revoked", autospec=True)
 @mock.patch(f"{MODULE}.JWT_COOKIE_NAME", "asf-cookie")
 @mock.patch(f"{MODULE}.b_map", None)
 def test_dynamic_url(
+    mock_is_session_revoked,
     mock_get_profile,
     mock_try_download_from_bucket,
+    mock_get_api_request_uuid,
     mock_get_yaml_file,
-    resources,
+    data_path,
     user_profile,
-    current_request
+    current_request,
 ):
     MOCK_RESPONSE = mock.Mock()
     mock_try_download_from_bucket.return_value = MOCK_RESPONSE
-    with resources.open("bucket_map_example.yaml") as f:
+    with open(data_path / "bucket_map_example.yaml") as f:
         mock_get_yaml_file.return_value = yaml.full_load(f)
 
     mock_get_profile.return_value = user_profile
+    mock_is_session_revoked.return_value = False
+    mock_get_api_request_uuid.return_value = None
     current_request.uri_params = {"proxy": "DATA-TYPE-1/PLATFORM-A/OBJECT_1"}
-    app.b_map = None
 
     # Can't use the chalice test client here as it doesn't seem to understand the `{proxy+}` route
     response = app.dynamic_url()
@@ -1096,39 +1499,87 @@ def test_dynamic_url(
         "gsfc-ngap-d-pa-dt1",
         "OBJECT_1",
         user_profile,
-        {}
+        {},
+        None,
     )
     assert response is MOCK_RESPONSE
 
 
 @mock.patch(f"{MODULE}.get_yaml_file", autospec=True)
+@mock.patch(f"{MODULE}.get_api_request_uuid", autospec=True)
 @mock.patch(f"{MODULE}.try_download_from_bucket", autospec=True)
 @mock.patch(f"{MODULE}.JwtManager.get_profile_from_headers", autospec=True)
 @mock.patch(f"{MODULE}.JWT_COOKIE_NAME", "asf-cookie")
 @mock.patch(f"{MODULE}.b_map", None)
-def test_dynamic_url_public(
+def test_dynamic_url_public_unauthenticated(
     mock_get_profile,
     mock_try_download_from_bucket,
+    mock_get_api_request_uuid,
     mock_get_yaml_file,
-    resources,
-    current_request
+    data_path,
+    current_request,
 ):
     MOCK_RESPONSE = mock.Mock()
     mock_try_download_from_bucket.return_value = MOCK_RESPONSE
-    with resources.open("bucket_map_example.yaml") as f:
+    with open(data_path / "bucket_map_example.yaml") as f:
         mock_get_yaml_file.return_value = yaml.full_load(f)
 
     mock_get_profile.return_value = None
+    mock_get_api_request_uuid.return_value = None
     current_request.uri_params = {"proxy": "BROWSE/PLATFORM-A/OBJECT_2"}
 
     # Can't use the chalice test client here as it doesn't seem to understand the `{proxy+}` route
     response = app.dynamic_url()
 
-    mock_try_download_from_bucket.assert_called_once_with("gsfc-ngap-d-pa-bro", "OBJECT_2", None, {})
+    mock_try_download_from_bucket.assert_called_once_with(
+        "gsfc-ngap-d-pa-bro",
+        "OBJECT_2",
+        None,
+        {},
+        None,
+    )
     assert response is MOCK_RESPONSE
 
 
 @mock.patch(f"{MODULE}.get_yaml_file", autospec=True)
+@mock.patch(f"{MODULE}.get_api_request_uuid", autospec=True)
+@mock.patch(f"{MODULE}.try_download_from_bucket", autospec=True)
+@mock.patch(f"{MODULE}.JwtManager.get_profile_from_headers", autospec=True)
+@mock.patch(f"{MODULE}.JWT_COOKIE_NAME", "asf-cookie")
+@mock.patch(f"{MODULE}.b_map", None)
+def test_dynamic_url_public_authenticated(
+    mock_get_profile,
+    mock_try_download_from_bucket,
+    mock_get_api_request_uuid,
+    mock_get_yaml_file,
+    data_path,
+    user_profile,
+    current_request,
+):
+    MOCK_RESPONSE = mock.Mock()
+    mock_try_download_from_bucket.return_value = MOCK_RESPONSE
+    with open(data_path / "bucket_map_example.yaml") as f:
+        mock_get_yaml_file.return_value = yaml.full_load(f)
+
+    mock_get_profile.return_value = user_profile
+    mock_get_api_request_uuid.return_value = None
+    current_request.uri_params = {"proxy": "BROWSE/PLATFORM-A/OBJECT_2"}
+
+    # Can't use the chalice test client here as it doesn't seem to understand the `{proxy+}` route
+    response = app.dynamic_url()
+
+    mock_try_download_from_bucket.assert_called_once_with(
+        "gsfc-ngap-d-pa-bro",
+        "OBJECT_2",
+        user_profile,
+        {},
+        None,
+    )
+    assert response is MOCK_RESPONSE
+
+
+@mock.patch(f"{MODULE}.get_yaml_file", autospec=True)
+@mock.patch(f"{MODULE}.get_api_request_uuid", autospec=True)
 @mock.patch(f"{MODULE}.try_download_from_bucket", autospec=True)
 @mock.patch(f"{MODULE}.JwtManager.get_profile_from_headers", autospec=True)
 @mock.patch(f"{MODULE}.JWT_COOKIE_NAME", "asf-cookie")
@@ -1136,16 +1587,18 @@ def test_dynamic_url_public(
 def test_dynamic_url_public_custom_headers(
     mock_get_profile,
     mock_try_download_from_bucket,
+    mock_get_api_request_uuid,
     mock_get_yaml_file,
-    resources,
-    current_request
+    data_path,
+    current_request,
 ):
     MOCK_RESPONSE = mock.Mock()
     mock_try_download_from_bucket.return_value = MOCK_RESPONSE
-    with resources.open("bucket_map_example.yaml") as f:
+    with open(data_path / "bucket_map_example.yaml") as f:
         mock_get_yaml_file.return_value = yaml.full_load(f)
 
     mock_get_profile.return_value = None
+    mock_get_api_request_uuid.return_value = None
     current_request.uri_params = {"proxy": "HEADERS/BROWSE/OBJECT_1"}
 
     # Can't use the chalice test client here as it doesn't seem to understand the `{proxy+}` route
@@ -1157,37 +1610,44 @@ def test_dynamic_url_public_custom_headers(
         None,
         {
             "custom-header-1": "custom-header-1-value",
-            "custom-header-2": "custom-header-2-value"
-        }
+            "custom-header-2": "custom-header-2-value",
+        },
+        None,
     )
     assert response is MOCK_RESPONSE
 
 
 @mock.patch(f"{MODULE}.get_yaml_file", autospec=True)
+@mock.patch(f"{MODULE}.get_api_request_uuid", autospec=True)
 @mock.patch(f"{MODULE}.try_download_from_bucket", autospec=True)
 @mock.patch(f"{MODULE}.user_in_group", autospec=True)
 @mock.patch(f"{MODULE}.JwtManager.get_profile_from_headers", autospec=True)
 @mock.patch(f"{MODULE}.JwtManager.get_header_to_set_auth_cookie", autospec=True)
+@mock.patch(f"{MODULE}.SESSION_MANAGER.is_session_revoked", autospec=True)
 @mock.patch(f"{MODULE}.JWT_COOKIE_NAME", "asf-cookie")
 @mock.patch(f"{MODULE}.b_map", None)
 def test_dynamic_url_private(
+    mock_is_session_revoked,
     mock_get_header_to_set_auth_cookie,
     mock_get_profile,
     mock_user_in_group,
     mock_try_download_from_bucket,
+    mock_get_api_request_uuid,
     mock_get_yaml_file,
-    resources,
+    data_path,
     user_profile,
-    current_request
+    current_request,
 ):
     MOCK_RESPONSE = mock.Mock()
     mock_try_download_from_bucket.return_value = MOCK_RESPONSE
     mock_get_header_to_set_auth_cookie.return_value = {"SET-COOKIE": "cookie"}
     mock_user_in_group.return_value = (True, user_profile)
-    with resources.open("bucket_map_example.yaml") as f:
+    with open(data_path / "bucket_map_example.yaml") as f:
         mock_get_yaml_file.return_value = yaml.full_load(f)
 
     mock_get_profile.return_value = user_profile
+    mock_is_session_revoked.return_value = False
+    mock_get_api_request_uuid.return_value = None
     current_request.uri_params = {"proxy": "PRIVATE/PLATFORM-A/OBJECT_2"}
 
     # Can't use the chalice test client here as it doesn't seem to understand the `{proxy+}` route
@@ -1197,37 +1657,44 @@ def test_dynamic_url_private(
         "gsfc-ngap-d-pa-priv",
         "OBJECT_2",
         user_profile,
-        {"SET-COOKIE": "cookie"}
+        {"SET-COOKIE": "cookie"},
+        None,
     )
     assert response is MOCK_RESPONSE
 
 
 @mock.patch(f"{MODULE}.get_yaml_file", autospec=True)
+@mock.patch(f"{MODULE}.get_api_request_uuid", autospec=True)
 @mock.patch(f"{MODULE}.try_download_from_bucket", autospec=True)
 @mock.patch(f"{MODULE}.user_in_group", autospec=True)
 @mock.patch(f"{MODULE}.JwtManager.get_profile_from_headers", autospec=True)
 @mock.patch(f"{MODULE}.JwtManager.get_header_to_set_auth_cookie", autospec=True)
+@mock.patch(f"{MODULE}.SESSION_MANAGER.is_session_revoked", autospec=True)
 @mock.patch(f"{MODULE}.JWT_COOKIE_NAME", "asf-cookie")
 @mock.patch(f"{MODULE}.b_map", None)
 def test_dynamic_url_private_custom_headers(
+    mock_is_session_revoked,
     mock_get_header_to_set_auth_cookie,
     mock_get_profile,
     mock_user_in_group,
     mock_try_download_from_bucket,
+    mock_get_api_request_uuid,
     mock_get_yaml_file,
-    resources,
+    data_path,
     user_profile,
-    current_request
+    current_request,
 ):
     MOCK_RESPONSE = mock.Mock()
     mock_try_download_from_bucket.return_value = MOCK_RESPONSE
 
     mock_get_header_to_set_auth_cookie.return_value = {"SET-COOKIE": "cookie"}
     mock_user_in_group.return_value = (True, user_profile)
-    with resources.open("bucket_map_example.yaml") as f:
+    with open(data_path / "bucket_map_example.yaml") as f:
         mock_get_yaml_file.return_value = yaml.full_load(f)
 
     mock_get_profile.return_value = user_profile
+    mock_is_session_revoked.return_value = False
+    mock_get_api_request_uuid.return_value = None
     current_request.uri_params = {"proxy": "HEADERS/PRIVATE/OBJECT_1"}
 
     # Can't use the chalice test client here as it doesn't seem to understand the `{proxy+}` route
@@ -1240,13 +1707,15 @@ def test_dynamic_url_private_custom_headers(
         {
             "custom-header-3": "custom-header-3-value",
             "custom-header-4": "custom-header-4-value",
-            "SET-COOKIE": "cookie"
-        }
+            "SET-COOKIE": "cookie",
+        },
+        None,
     )
     assert response is MOCK_RESPONSE
 
 
 @mock.patch(f"{MODULE}.get_yaml_file", autospec=True)
+@mock.patch(f"{MODULE}.get_api_request_uuid", autospec=True)
 @mock.patch(f"{MODULE}.try_download_from_bucket", autospec=True)
 @mock.patch(f"{MODULE}.JwtManager.get_profile_from_headers", autospec=True)
 @mock.patch(f"{MODULE}.JWT_COOKIE_NAME", "asf-cookie")
@@ -1254,35 +1723,48 @@ def test_dynamic_url_private_custom_headers(
 def test_dynamic_url_public_within_private(
     mock_get_profile_from_headers,
     mock_try_download_from_bucket,
+    mock_get_api_request_uuid,
     mock_get_yaml_file,
-    current_request
+    current_request,
 ):
     # TODO(reweeden): Make an end-to-end version of this test as well
     MOCK_RESPONSE = mock.Mock()
     mock_try_download_from_bucket.return_value = MOCK_RESPONSE
     mock_get_yaml_file.return_value = {
         "MAP": {
-            "FOO": "bucket"
+            "FOO": "bucket",
         },
         "PUBLIC_BUCKETS": ["bucket/BROWSE"],
         "PRIVATE_BUCKETS": {
-            "bucket": ["PERMISSION"]
-        }
+            "bucket": ["PERMISSION"],
+        },
     }
 
     mock_get_profile_from_headers.return_value = None
+    mock_get_api_request_uuid.return_value = None
     current_request.uri_params = {"proxy": "FOO/BROWSE/OBJECT_1"}
 
     # Can't use the chalice test client here as it doesn't seem to understand the `{proxy+}` route
     response = app.dynamic_url()
 
-    mock_try_download_from_bucket.assert_called_once_with("gsfc-ngap-d-bucket", "BROWSE/OBJECT_1", None, {})
+    mock_try_download_from_bucket.assert_called_once_with(
+        "gsfc-ngap-d-bucket",
+        "BROWSE/OBJECT_1",
+        None,
+        {},
+        None,
+    )
     assert response is MOCK_RESPONSE
 
 
 @mock.patch(f"{MODULE}.get_yaml_file", autospec=True)
-def test_dynamic_url_bad_bucket(mock_get_yaml_file, mock_make_html_response, resources, current_request):
-    with resources.open("bucket_map_example.yaml") as f:
+def test_dynamic_url_bad_bucket(
+    mock_get_yaml_file,
+    mock_make_html_response,
+    data_path,
+    current_request,
+):
+    with open(data_path / "bucket_map_example.yaml") as f:
         mock_get_yaml_file.return_value = yaml.full_load(f)
 
     current_request.uri_params = {"proxy": "DATA-TYPE-1/NONEXISTENT/OBJECT_1"}
@@ -1295,11 +1777,11 @@ def test_dynamic_url_bad_bucket(mock_get_yaml_file, mock_make_html_response, res
         {
             "contentstring": "File not found",
             "title": "File not found",
-            "requestid": "request_1234"
+            "requestid": "request_1234",
         },
         {},
         404,
-        "error.html"
+        "error.html",
     )
     assert response.body == "Mock response"
     assert response.status_code == 404
@@ -1313,11 +1795,11 @@ def test_dynamic_url_directory(
     mock_get_profile,
     mock_get_yaml_file,
     mock_make_html_response,
-    resources,
+    data_path,
     user_profile,
-    current_request
+    current_request,
 ):
-    with resources.open("bucket_map_example.yaml") as f:
+    with open(data_path / "bucket_map_example.yaml") as f:
         mock_get_yaml_file.return_value = yaml.full_load(f)
 
     mock_get_profile.return_value = user_profile
@@ -1330,11 +1812,11 @@ def test_dynamic_url_directory(
         {
             "contentstring": "Request does not appear to be valid.",
             "title": "Request Not Serviceable",
-            "requestid": "request_1234"
+            "requestid": "request_1234",
         },
         {},
         404,
-        "error.html"
+        "error.html",
     )
     assert response.body == "Mock response"
     assert response.status_code == 404
@@ -1342,28 +1824,36 @@ def test_dynamic_url_directory(
 
 
 @mock.patch(f"{MODULE}.get_yaml_file", autospec=True)
+@mock.patch(f"{MODULE}.get_api_request_uuid", autospec=True)
 @mock.patch(f"{MODULE}.try_download_from_bucket", autospec=True)
+@mock.patch(f"{MODULE}.get_profile_with_jwt_bearer", autospec=True)
 @mock.patch(f"{MODULE}.JwtManager.get_profile_from_headers", autospec=True)
-@mock.patch(f"{MODULE}.RequestAuthorizer._handle_auth_bearer_header", autospec=True)
 @mock.patch(f"{MODULE}.JwtManager.get_header_to_set_auth_cookie", autospec=True)
 @mock.patch(f"{MODULE}.JWT_COOKIE_NAME", "asf-cookie")
+@mock.patch(f"{MODULE}.b_map", None)
 def test_dynamic_url_bearer_auth(
     mock_get_header_to_set_auth_cookie,
-    mock_handle_auth_bearer_header,
-    mock_get_profile,
+    mock_get_profile_from_headers,
+    mock_get_profile_with_jwt_bearer,
     mock_try_download_from_bucket,
+    mock_get_api_request_uuid,
     mock_get_yaml_file,
-    resources,
+    data_path,
     user_profile,
-    current_request
+    current_request,
 ):
-    mock_try_download_from_bucket.return_value = chalice.Response(body="Mock response", headers={}, status_code=200)
-    mock_handle_auth_bearer_header.return_value = user_profile
+    mock_try_download_from_bucket.return_value = chalice.Response(
+        body="Mock response",
+        headers={},
+        status_code=200,
+    )
+    mock_get_profile_with_jwt_bearer.return_value = user_profile
     mock_get_header_to_set_auth_cookie.return_value = {"SET-COOKIE": "cookie"}
-    with resources.open("bucket_map_example.yaml") as f:
+    with open(data_path / "bucket_map_example.yaml") as f:
         mock_get_yaml_file.return_value = yaml.full_load(f)
 
-    mock_get_profile.return_value = None
+    mock_get_profile_from_headers.return_value = None
+    mock_get_api_request_uuid.return_value = None
     current_request.uri_params = {"proxy": "DATA-TYPE-1/PLATFORM-A/OBJECT_1"}
     current_request.headers = {"Authorization": "bearer b64token"}
 
@@ -1374,7 +1864,8 @@ def test_dynamic_url_bearer_auth(
         "gsfc-ngap-d-pa-dt1",
         "OBJECT_1",
         user_profile,
-        {"SET-COOKIE": "cookie"}
+        {"SET-COOKIE": "cookie"},
+        None,
     )
     assert response.body == "Mock response"
     assert response.status_code == 200
@@ -1384,52 +1875,59 @@ def test_dynamic_url_bearer_auth(
 @mock.patch(f"{MODULE}.get_s3_credentials", autospec=True)
 @mock.patch(f"{MODULE}.get_yaml_file", autospec=True)
 @mock.patch(f"{MODULE}.JwtManager.get_profile_from_headers", autospec=True)
+@mock.patch(f"{MODULE}.SESSION_MANAGER.is_session_revoked", autospec=True)
 @mock.patch(f"{MODULE}.b_map", None)
 def test_s3credentials(
+    mock_is_session_revoked,
     mock_get_profile,
     mock_get_yaml_file,
     mock_get_s3_credentials,
+    mock_retrieve_secret,
     mock_get_urs_creds,
-    resources,
+    data_path,
     user_profile,
-    client
+    client,
 ):
+    del mock_retrieve_secret
+    del mock_get_urs_creds
+
     mock_get_s3_credentials.return_value = {
         "AccessKeyId": "access_key",
         "SecretAccessKey": "secret_access_key",
         "SessionToken": "session_token",
-        "Expiration": "expiration"
+        "Expiration": "expiration",
     }
-    with resources.open("bucket_map_example.yaml") as f:
+    with open(data_path / "bucket_map_example.yaml") as f:
         mock_get_yaml_file.return_value = yaml.full_load(f)
     mock_get_profile.return_value = user_profile
+    mock_is_session_revoked.return_value = False
 
     response = client.http.get("/s3credentials")
 
     assert response.json_body == {
-        "AccessKeyId": "access_key",
-        "SecretAccessKey": "secret_access_key",
-        "SessionToken": "session_token",
-        "Expiration": "expiration"
+        "accessKeyId": "access_key",
+        "secretAccessKey": "secret_access_key",
+        "sessionToken": "session_token",
+        "expiration": "expiration",
     }
     assert response.status_code == 200
 
 
 @mock.patch(f"{MODULE}.get_yaml_file", autospec=True)
-@mock.patch(f"{MODULE}.RequestAuthorizer._handle_auth_bearer_header", autospec=True)
 @mock.patch(f"{MODULE}.JwtManager.get_profile_from_headers", autospec=True)
 @mock.patch(f"{MODULE}.do_auth_and_return", autospec=True)
 @mock.patch(f"{MODULE}.b_map", None)
 def test_s3credentials_unauthenticated(
     mock_do_auth_and_return,
     mock_get_profile,
-    mock_handle_auth_bearer_header,
     mock_get_yaml_file,
-    resources,
-    client
+    mock_retrieve_secret,
+    data_path,
+    client,
 ):
-    mock_handle_auth_bearer_header.return_value = None
-    with resources.open("bucket_map_example.yaml") as f:
+    del mock_retrieve_secret
+
+    with open(data_path / "bucket_map_example.yaml") as f:
         mock_get_yaml_file.return_value = yaml.full_load(f)
     mock_get_profile.return_value = None
     mock_response = chalice.Response(body="Mock response", headers={}, status_code=301)
@@ -1443,17 +1941,24 @@ def test_s3credentials_unauthenticated(
 
 @mock.patch(f"{MODULE}.get_yaml_file", autospec=True)
 @mock.patch(f"{MODULE}.JwtManager.get_profile_from_headers", autospec=True)
+@mock.patch(f"{MODULE}.SESSION_MANAGER.is_session_revoked", autospec=True)
 @mock.patch(f"{MODULE}.b_map", None)
 def test_s3credentials_no_permissions(
+    mock_is_session_revoked,
     mock_get_profile,
     mock_get_yaml_file,
+    mock_retrieve_secret,
     mock_get_urs_creds,
     mock_make_html_response,
     user_profile,
-    client
+    client,
 ):
+    del mock_retrieve_secret
+    del mock_get_urs_creds
+
     mock_get_yaml_file.return_value = {}
     mock_get_profile.return_value = user_profile
+    mock_is_session_revoked.return_value = False
 
     client.http.get("/s3credentials")
 
@@ -1461,11 +1966,11 @@ def test_s3credentials_no_permissions(
         {
             "contentstring": "You do not have permission to access any data.",
             "title": "Could not access data",
-            "requestid": app.app.lambda_context.aws_request_id
+            "requestid": app.app.lambda_context.aws_request_id,
         },
         {},
         403,
-        "error.html"
+        "error.html",
     )
 
 
@@ -1481,22 +1986,24 @@ def test_get_s3_credentials(mock_boto3, monkeypatch):
         RoleSessionName="role-session-name",
         ExternalId="user",
         DurationSeconds=3600,
-        Policy="{}"
+        Policy="{}",
     )
 
 
-def test_profile(client):
+def test_profile(mock_retrieve_secret, client):
+    del mock_retrieve_secret
+
     response = client.http.get("/profile")
 
     assert response.body == b"Profile not available."
     assert response.status_code == 200
+    assert response.headers["Content-Type"] == "text/plain"
 
 
-@mock.patch(f"{MODULE}.retrieve_secret", autospec=True)
 def test_pubkey(mock_retrieve_secret, monkeypatch, client):
     mock_retrieve_secret.return_value = {
         "rsa_pub_key": base64.b64encode(b"pub-key").decode(),
-        "rsa_priv_key": base64.b64encode(b"priv-key").decode()
+        "rsa_priv_key": base64.b64encode(b"priv-key").decode(),
     }
     monkeypatch.setattr(app.JWT_MANAGER, "algorithm", "algo")
     response = client.http.get("/pubkey")
@@ -1505,8 +2012,24 @@ def test_pubkey(mock_retrieve_secret, monkeypatch, client):
     assert response.status_code == 200
 
 
-def test_x_origin_request_id_forwarded(client):
+def test_x_origin_request_id_forwarded(mock_retrieve_secret, client):
+    del mock_retrieve_secret
+
     # Could be any endpoint, but profile is the simplest
-    response = client.http.get("/profile", headers={"x-origin-request-id": "x_origin_request_1234"})
+    response = client.http.get(
+        "/profile",
+        headers={"x-origin-request-id": "x_origin_request_1234"},
+    )
 
     assert response.headers["x-origin-request-id"] == "x_origin_request_1234"
+
+
+def test_get_api_request_uuid():
+    response = app.get_api_request_uuid({"A-api-request-uuid": "test-uuid"})
+    assert response == "test-uuid"
+
+    response = app.get_api_request_uuid({"A-userid": "test-userid"})
+    assert response is None
+
+    response = app.get_api_request_uuid(None)
+    assert response is None

@@ -1,11 +1,11 @@
 SOURCES := \
-	lambda/var/otel-config/collector.yaml \
-	lambda/app.py \
-	lambda/tea_bumper.py \
-	lambda/update_lambda.py
+	src/thin_egress_app/var/otel-config/collector.yaml \
+	src/thin_egress_app/app.py \
+	src/thin_egress_app/tea_bumper.py \
+	src/thin_egress_app/update_lambda.py
 
-HTML_TEMPLATES := $(wildcard lambda/templates/*.html)
-MD_TEMPLATES := $(wildcard lambda/templates/*.md)
+HTML_TEMPLATES := $(wildcard templates/*.html)
+MD_TEMPLATES := $(wildcard templates/*.md)
 TERRAFORM := $(wildcard terraform/*)
 
 REQUIREMENTS_IN := $(wildcard requirements/*.in)
@@ -15,9 +15,9 @@ REQUIREMENTS_TXT := $(REQUIREMENTS_IN:.in=.txt)
 DIR := dist
 EMPTY := $(DIR)/empty
 # Temporary artifacts
-DIST_SOURCES := $(SOURCES:lambda/%=$(DIR)/code/%)
-DIST_MD_RESOURCES := $(MD_TEMPLATES:lambda/%.md=$(DIR)/code/%.html)
-DIST_HTML_RESOURCES := $(HTML_TEMPLATES:lambda/%=$(DIR)/code/%)
+DIST_SOURCES := $(SOURCES:src/thin_egress_app/%=$(DIR)/code/%)
+DIST_MD_RESOURCES := $(MD_TEMPLATES:%.md=$(DIR)/code/%.html)
+DIST_HTML_RESOURCES := $(HTML_TEMPLATES:%=$(DIR)/code/%)
 DIST_RESOURCES := $(DIST_HTML_RESOURCES) $(DIST_MD_RESOURCES)
 DIST_TERRAFORM := $(TERRAFORM:terraform/%=$(DIR)/terraform/%)
 
@@ -31,7 +31,7 @@ DOCKER := docker
 # On Linux we need to do a bit of userid finagling so that the output files
 # end up being owned by us and not by root. On Mac this works out of the box.
 DOCKER_USER_ARG := --user "$(shell id -u):$(shell id -g)"
-DOCKER_COMMAND = $(DOCKER) run --rm $(DOCKER_USER_ARG) -v "$$PWD":/var/task $(DOCKER_ARGS)
+DOCKER_COMMAND = $(DOCKER) run --rm $(DOCKER_USER_ARG) -v "$$PWD":/var/task $(DOCKER_ARGS) --entrypoint ""
 
 PYTHON := python3
 BUILD_VENV := $(DIR)/.venv
@@ -57,7 +57,6 @@ Makefile.config:
 include Makefile.config
 
 ifdef DOCKER_COMMAND
-DOCKER_LAMBDA_CI = $(DOCKER_COMMAND) lambci/lambda:build-python3.8
 DOCKER_DEPENDENCY_BUILDER = $(DOCKER_COMMAND) tea-dependency-builder
 endif
 
@@ -71,7 +70,7 @@ all: build ;
 
 # Build everything
 .PHONY: build
-build: \
+build: tea-dependency-builder \
 	$(DIR)/thin-egress-app-code.zip \
 	$(DIR)/thin-egress-app-dependencies.zip \
 	$(DIR)/thin-egress-app.yaml \
@@ -106,20 +105,20 @@ $(BUILD_VENV): requirements/requirements-make.txt
 $(DIR)/thin-egress-app-dependencies.zip: requirements/requirements.txt $(REQUIREMENTS_DEPS)
 	rm -rf $(DIR)/python
 	@mkdir -p $(DIR)/python
-	$(DOCKER_LAMBDA_CI) build/dependency_builder.sh "$(DIR)/thin-egress-app-dependencies.zip" "$(DIR)"
+	$(DOCKER_DEPENDENCY_BUILDER) build/dependency_builder.sh "$(DIR)/thin-egress-app-dependencies.zip" "$(DIR)"
 
 .SECONDARY: $(DIST_MD_RESOURCES)
-$(DIST_MD_RESOURCES): $(DIR)/code/%.html: lambda/%.md $(BUILD_VENV)
+$(DIST_MD_RESOURCES): $(DIR)/code/%.html: %.md $(BUILD_VENV)
 	@mkdir -p $(@D)
 	$(BUILD_VENV)/bin/python scripts/render_md.py $< --output $@
 
 .SECONDARY: $(DIST_RESOURCES)
-$(DIST_HTML_RESOURCES): $(DIR)/code/%: lambda/%
+$(DIST_HTML_RESOURCES): $(DIR)/code/%: %
 	@mkdir -p $(@D)
 	cp $< $@
 
 .SECONDARY: $(DIST_SOURCES)
-$(DIST_SOURCES): $(DIR)/code/%: lambda/%
+$(DIST_SOURCES): $(DIR)/code/%: src/thin_egress_app/%
 	@mkdir -p $(@D)
 	cp $< $@
 	$(PYTHON) scripts/sed.py -i $@ "<BUILD_ID>" "${BUILD_ID}"
@@ -271,19 +270,24 @@ cleandeploy:
 ###############
 
 .PHONY: tea-dependency-builder
-tea-dependency-builder: build/lambda-ci.Dockerfile
-	$(DOCKER) build -f build/lambda-ci.Dockerfile -t tea-dependency-builder ./build
+tea-dependency-builder: build/tea-dependency-builder.Dockerfile
+	$(DOCKER) build -f build/tea-dependency-builder.Dockerfile -t tea-dependency-builder ./build
 	@mkdir -p $(EMPTY)
 	@touch $@
 
-requirements/requirements-dev.txt: requirements/requirements-dev.in requirements/requirements.txt
+requirements/requirements.txt: requirements/requirements.in requirements/constraints.txt
+
+requirements/requirements-dev.txt: \
+	requirements/requirements-dev.in \
+	requirements/constraints.txt \
+	requirements/requirements.txt
 
 requirements/%.txt: requirements/%.in
-	$(DOCKER_DEPENDENCY_BUILDER) pip-compile -q -U --cache-dir /var/task/$(DIR)/.pip-cache/ $<
+	$(DOCKER_DEPENDENCY_BUILDER) pip-compile -q -U --cache-dir /var/task/$(DIR)/.pip-cache/ --no-strip-extras --output-file $@ $<
 
 .PHONY: lock
 lock: $(REQUIREMENTS_TXT)
 
 .PHONY: test
 test:
-	pytest --cov=lambda --cov-report=term-missing --cov-branch tests
+	pytest --cov=thin_egress_app --cov-report=term-missing --cov-branch tests

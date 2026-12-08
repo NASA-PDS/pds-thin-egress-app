@@ -1,8 +1,8 @@
 locals {
-  vpc_security_group_ids_set = length(var.vpc_security_group_ids) > 0
+  vpc_security_group_ids_set       = length(var.vpc_security_group_ids) > 0
   cloudformation_template_filename = "${path.module}/thin-egress-app.yaml"
-  lambda_source_filename     = "${path.module}/lambda.zip"
-  dependency_layer_filename  ="${path.module}/dependencylayer.zip"
+  lambda_source_filename           = "${path.module}/lambda.zip"
+  dependency_layer_filename        = "${path.module}/dependencylayer.zip"
 }
 
 resource "aws_security_group" "egress_lambda" {
@@ -19,38 +19,54 @@ resource "aws_security_group" "egress_lambda" {
 }
 
 resource "aws_s3_bucket" "lambda_source" {
-  tags = var.tags
+  tags = merge(var.tags, { DAR = "YES" })
 }
 
-resource "aws_s3_bucket_object" "lambda_source" {
-  bucket = aws_s3_bucket.lambda_source.bucket
-  key    = "${filemd5(local.lambda_source_filename)}.zip"
-  source = local.lambda_source_filename
-  etag   = filemd5(local.lambda_source_filename)
+resource "aws_s3_object" "lambda_source" {
+  bucket      = aws_s3_bucket.lambda_source.bucket
+  key         = "lambda-${filemd5(local.lambda_source_filename)}.zip"
+  source      = local.lambda_source_filename
+  source_hash = filemd5(local.lambda_source_filename)
+  tags        = var.tags
+
+  lifecycle {
+    # Ensure the old object still exists in case the CloudFormation stack update
+    # fails and needs to roll back
+    create_before_destroy = true
+  }
 }
 
-resource "aws_s3_bucket_object" "lambda_code_dependency_archive" {
-  bucket = aws_s3_bucket.lambda_source.bucket
-  key    = "${filemd5(local.dependency_layer_filename)}.zip"
-  source = local.dependency_layer_filename
-  etag   = filemd5(local.dependency_layer_filename)
+resource "aws_s3_object" "lambda_code_dependency_archive" {
+  bucket      = aws_s3_bucket.lambda_source.bucket
+  key         = "dependency-${filemd5(local.dependency_layer_filename)}.zip"
+  source      = local.dependency_layer_filename
+  source_hash = filemd5(local.dependency_layer_filename)
+  tags        = var.tags
+
+  lifecycle {
+    # Ensure the old object still exists in case the CloudFormation stack update
+    # fails and needs to roll back
+    create_before_destroy = true
+  }
 }
 
-resource "aws_s3_bucket_object" "cloudformation_template" {
-  bucket = aws_s3_bucket.lambda_source.bucket
-  key    = "${filemd5(local.cloudformation_template_filename)}.yaml"
-  source = local.cloudformation_template_filename
-  etag   = filemd5(local.cloudformation_template_filename)
+resource "aws_s3_object" "cloudformation_template" {
+  bucket      = aws_s3_bucket.lambda_source.bucket
+  key         = "cloudformation-${filemd5(local.cloudformation_template_filename)}.yaml"
+  source      = local.cloudformation_template_filename
+  source_hash = filemd5(local.cloudformation_template_filename)
+  tags        = var.tags
+
+  lifecycle {
+    # Ensure the old object still exists in case the CloudFormation stack update
+    # fails and needs to roll back
+    create_before_destroy = true
+  }
 }
 
 resource "aws_cloudformation_stack" "thin_egress_app" {
-  depends_on   = [
-    aws_s3_bucket_object.lambda_source,
-    aws_s3_bucket_object.lambda_code_dependency_archive,
-    aws_s3_bucket_object.cloudformation_template
-  ]
   name         = substr(var.stack_name, 0, 36)
-  template_url = "https://s3.amazonaws.com/${aws_s3_bucket_object.lambda_source.bucket}/${aws_s3_bucket_object.cloudformation_template.key}"
+  template_url = "https://s3.amazonaws.com/${aws_s3_object.lambda_source.bucket}/${aws_s3_object.cloudformation_template.key}"
   capabilities = ["CAPABILITY_NAMED_IAM"]
   parameters = {
     AuthBaseUrl                     = var.auth_base_url
@@ -67,9 +83,9 @@ resource "aws_cloudformation_stack" "thin_egress_app" {
     HtmlTemplateDir                 = var.html_template_dir
     JwtAlgo                         = var.jwt_algo
     JwtKeySecretName                = var.jwt_secret_name
-    LambdaCodeDependencyArchive     = aws_s3_bucket_object.lambda_code_dependency_archive.key
-    LambdaCodeS3Bucket              = aws_s3_bucket_object.lambda_source.bucket
-    LambdaCodeS3Key                 = aws_s3_bucket_object.lambda_source.key
+    LambdaCodeDependencyArchive     = aws_s3_object.lambda_code_dependency_archive.key
+    LambdaCodeS3Bucket              = aws_s3_object.lambda_source.bucket
+    LambdaCodeS3Key                 = aws_s3_object.lambda_source.key
     LambdaTimeout                   = var.lambda_timeout
     LambdaMemory                    = var.lambda_memory
     Loglevel                        = var.log_level
@@ -85,13 +101,7 @@ resource "aws_cloudformation_stack" "thin_egress_app" {
     VPCSecurityGroupIDs             = local.vpc_security_group_ids_set ? join(",", var.vpc_security_group_ids) : aws_security_group.egress_lambda[0].id
     VPCSubnetIDs                    = join(",", var.vpc_subnet_ids)
     UseCorsCookieDomain             = var.use_cors ? "True" : "False"
+    AllowedCorsOrigins              = join(",", var.allowed_cors_origins)
   }
   tags = var.tags
-}
-
-data "aws_cloudformation_stack" "thin_egress_stack" {
-  name = aws_cloudformation_stack.thin_egress_app.name
-  depends_on = [
-    aws_cloudformation_stack.thin_egress_app
-  ]
 }

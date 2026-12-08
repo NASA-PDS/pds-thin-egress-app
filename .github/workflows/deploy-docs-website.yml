@@ -2,16 +2,16 @@ name: Deploy documentation to Github Pages
 on:
   push:
     branches:
-      - master
+      - main
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
-      - uses: actions/setup-python@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          python-version: 3.9
+          python-version: "3.12"
       - run: pip install -r requirements/requirements-docs.txt
       - run: mkdocs gh-deploy --force
 

@@ -1,6 +1,7 @@
+-c constraints.txt
 cachetools
 cfnresponse
 chalice
-flatdict
-git+https://github.com/asfadmin/rain-api-core.git@e1638eec08353651ed42105840ba6a80a7141ac2
+git+https://github.com/asfadmin/rain-api-core.git@0d7fb8a5788aff0d207c8c27590e9d1b68b1c94e
 netaddr
+pyjwt

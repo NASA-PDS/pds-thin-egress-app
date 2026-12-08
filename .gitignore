@@ -1,6 +1,7 @@
 # Python
 *.pyc
 /venv
+.venv
 
 # IDE
 .idea
@@ -9,11 +10,10 @@
 .DS_Store
 
 # Tools
-.terraform
-/terraform/providers.tf
+.terraform*
 terraform.tfstate*
 *.tfvars
-/lambda/.chalice
+/src/thin_egress_app/.chalice
 .coverage
 
 # Config

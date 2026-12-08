@@ -1,34 +1,51 @@
 # Deploying
 
+It is recommended to deploy any production system using an Infrastructure As
+Code (IAC) solution such as [`terraform`](https://www.terraform.io) or AWS
+CloudFormation. The commands in this section exist to help you get started and
+understand how the TEA infrastructure works, but do not necessarily represent
+the best way to deploy TEA in production.
+
 ## Quickstart
 
-You can either download [`deploy.sh`](https://github.com/asfadmin/thin-egress-app/blob/devel/build/deploy.sh)
-and run it, or, as show below, curl the output directly into bash.
+You can install the TEA command line tool to get a TEA stack up and running as
+fast as possible. It is **not recommended** to use this method for production
+deployments.
 
-This bash script requires `curl`,
-[`awscli`](https://docs.aws.amazon.com/cli/latest/userguide/cli-chap-install.html),
-[`Session Manager Plugin`](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html),
-and [`jq`](https://github.com/stedolan/jq/wiki/Installation) to be
-installed.
+### Installation
 
-Run `deploy.sh` by replacing all `<VARIABLES>` with the appropriate
-values. `STACK-NAME` should be less than 20 characters, lower-case
-letters, numbers, or `-`. It should also be globally unique.
+We recommend using [`pipx`](https://pypi.org/project/pipx/) to simplify
+virtual environment management for command line tools. `pipx install` provides
+an interface similar to `pip install` which means the following commands can be
+run using either `pipx` or `pip` if you prefer to do your own virtual
+environment management.
 
-```bash
-curl -s 'https://raw.githubusercontent.com/asfadmin/thin-egress-app/devel/build/deploy.sh' | bash /dev/stdin \
-            --stack-name=<STACK-NAME> \
-            --aws-profile=<AWS-PROFILE-NAME \
-            --bastion="<SSM-BASTION-NAME>" \
-            --key-file=<LOCAL-PATH-TO-YOUR-PRIVATE-KEY> \
-            --uid=<EDL-APP-UID> \
-            --client-id=<EDL-APP-CLIENT-ID> \
-            --pass='<EDL-APP-PASSWORD>' \
-            --maturity=<SBX|DEV|SIT|INT|UAT|TEST|PROD>  \
-            --edl-user-creds='<EDL-USERNAME>:<EDL-PASSWORD>'
+To install the TEA CLI using git over SSH:
+```
+pipx install git+ssh://git@github.com/asfadmin/thin-egress-app.git#subdirectory=src/tea-cli
 ```
 
-All parameters are optional, but not supplying params affects behavior.
+Or, to install the TEA CLI using git over HTTPS:
+```
+pipx install git+https://github.com/asfadmin/thin-egress-app.git#subdirectory=src/tea-cli
+```
+
+### Using the TEA CLI
+
+*NOTE: For a detailed, up to date list of available functionality run:*
+```
+tea --help
+```
+
+To quickly get a TEA stack up and running use the `quickdeploy` subcommand:
+```
+tea quickdeploy
+```
+
+This will guide you through an interactive prompt where you can choose to
+deploy various resources needed to set up a basic functioning TEA stack. Each
+step might prompt you for certain input configuration which can also be passed
+on the command line. See `tea quickdeploy --help` for a list of argument names.
 
 ## Getting TEA Code
 
@@ -134,6 +151,7 @@ aws $AWSENV secretsmanager create-secret --name jwt_secret_for_tea \
    * `CookieDomain` - (OPTIONAL) domain name value for minting cookies
    * `DomainCertArn` - (OPTIONAL) Arn to a AWS ACM SSL Cert for HTTPS access
    * `UseCorsCookieDomain` - If `True`, and `CookieDomain` is set, this enables CORS Response Headers
+   * `AllowedCorsOrigins` - (OPTIONAL) Comma-separated list of origins that receive CORS Response Headers (i.e `https://search.asf.alaska.edu`). A leading `*.` on the host matches subdomains, so `https://*.asf.alaska.edu` matches `https://search.asf.alaska.edu` but not `https://asf.alaska.edu`. Scheme and port must match exactly
 * **Lambda Code**:
    * `LambdaCodeS3Bucket` - S3 bucket where Lambda code zip files are kept
    * `LambdaCodeS3Key` - Object name of Lambda code zip
@@ -219,15 +237,15 @@ aws cloudformation deploy --profile=${AWS_PROFILE} --region=${AWS_REGION} \
         Maturity=DEV \
         PermissionsBoundaryName=NGAPShRoleBoundary \
         PrivateVPC=$VPCID \
-        SessionTTL=168 \
+        SessionTTL=24 \
         StageName=API \
         URSAuthCredsSecretName="urs_creds_for_tea" \
         UseReverseBucketMap="False" \
         UseCorsCookieDomain="False" \
         VPCSecurityGroupIDs=$SECURITYGROUP \
         VPCSubnetIDs=$SUBNETID
-
 ```
+
 ### From Terraform
 
 Why would you want to deploy it from Terraform? Just use
@@ -241,7 +259,6 @@ Please see the
 for current TEA deployment and configuration procedures.
 
 ### Enabling S3 direct access
-*NOTE: Support for S3 direct access is currently experimental*
 
 TEA supports handing out s3 direct access credentials over the optional
 `/s3credentials` endpoint. This endpoint can be deployed by setting the

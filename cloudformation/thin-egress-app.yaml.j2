@@ -74,6 +74,11 @@ Parameters:
       - "True"
     Description: 'Use cookie domain for CORS header support'
 
+  AllowedCorsOrigins:
+    Type: String
+    Default: ""
+    Description: "Comma-separated origins allowed for CORS. A leading '*.' on the host matches subdomains (eg 'https://example.com,https://*.asf.alaska.edu')"
+
   DomainName:
     Type: String
     Default: ""
@@ -199,8 +204,8 @@ Parameters:
 
   SessionTTL:
     Type: Number
-    Default: 168
-    Description: "Time to live for auth session, in hours. 168 is a week."
+    Default: 24
+    Description: "Time to live for auth session, in hours."
 
   StageName:
     Type: String
@@ -458,6 +463,11 @@ Resources:
                 Resource: '*'
               - Effect: Allow
                 Action:
+                  - dynamodb:PutItem
+                  - dynamodb:Query
+                Resource: !GetAtt RevokedSessionTable.Arn
+              - Effect: Allow
+                Action:
                   - logs:CreateLogGroup
                   - logs:CreateLogStream
                   - logs:PutLogEvents
@@ -532,7 +542,7 @@ Resources:
           vpcid: !Sub "${PrivateVPC}"
       Timeout: !Ref LambdaTimeout
       Handler: update_lambda.lambda_handler
-      Runtime: 'python3.8'
+      Runtime: 'python3.12'
       Layers:
         - !Ref EgressLambdaDependencyLayer
       #MemorySize: 128
@@ -554,13 +564,25 @@ Resources:
         Protocol: lambda
         Region: !Sub 'us-east-1'
 
+  RevokedSessionTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      AttributeDefinitions:
+        - AttributeName: SessionId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: SessionId
+          KeyType: HASH
+      BillingMode: PAY_PER_REQUEST
+      TimeToLiveSpecification:
+        AttributeName: ExpiresAt
+        Enabled: true
+
   EgressLambdaDependencyLayer:
     Type: AWS::Lambda::LayerVersion
     Properties:
       CompatibleRuntimes:
-      - python3.6
-      - python3.7
-      - python3.8
+      - python3.12
       Content:
         S3Bucket: !Ref LambdaCodeS3Bucket
         S3Key: !Ref LambdaCodeDependencyArchive
@@ -591,6 +613,7 @@ Resources:
         Variables:
           CORS_ORIGIN:
             !If [CheckIfCorsHeadersNeedConfigured, !Ref CookieDomain, !Ref "AWS::NoValue"]
+          ALLOWED_CORS_ORIGINS: !Ref AllowedCorsOrigins
           DOMAIN_NAME:
             !If
               - DomainNameIsSet
@@ -620,8 +643,10 @@ Resources:
           HTML_TEMPLATE_DIR: !Ref HtmlTemplateDir
           JWT_KEY_SECRET_NAME: !Ref JwtKeySecretName
           JWT_ALGO: !Ref JwtAlgo
+          REVOKED_SESSION_TABLE: !Ref RevokedSessionTable
+          ENABLE_S3_CREDENTIALS_ENDPOINT: !Ref EnableS3CredentialsEndpoint
           AWS_LAMBDA_EXEC_WRAPPER: !Ref OtLambdaExecWrapper
-          OPENTELEMETRY_COLLECTOR_CONFIG_FILE: !Ref OtCollectorConfigFile
+          OPENTELEMETRY_COLLECTOR_CONFIG_URI: !Ref OtCollectorConfigFile
           OTEL_LOG_LEVEL: !Ref OtLogLevel
           OTEL_SERVICE_NAME: !Ref OtServiceName
           OTEL_TRACES_SAMPLER: !Ref OtTracesSampler
@@ -629,10 +654,10 @@ Resources:
           OTEL_COLLECTOR_URL: !Ref OtCollectorURL
       Timeout: !Ref LambdaTimeout
       Handler: app.app
-      Runtime: 'python3.8'
+      Runtime: 'python3.12'
       Layers:
         - !Ref EgressLambdaDependencyLayer
-        - !Sub "arn:aws:lambda:${AWS::Region}:901920570463:layer:aws-otel-python38-ver-1-5-0:3"
+        - !Sub "arn:aws:lambda:${AWS::Region}:901920570463:layer:aws-otel-python-amd64-ver-1-32-0:3"
       MemorySize: !Ref LambdaMemory
 
   ExtDomainName:
@@ -1109,7 +1134,7 @@ Resources:
           BUILD_VERSION: "{{ build_version }}"
           MATURITY: !Ref Maturity
       Handler: tea_bumper.lambda_handler
-      Runtime: 'python3.8'
+      Runtime: 'python3.12'
       Layers:
         - !Ref EgressLambdaDependencyLayer
 

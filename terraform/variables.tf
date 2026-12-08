@@ -149,7 +149,7 @@ variable "private_vpc" {
 variable "session_ttl" {
   type        = number
   default     = null
-  description = "Time to live for auth session, in hours. 168 is a week."
+  description = "Time to live for auth session, in hours."
 }
 
 variable "stack_name" {
@@ -193,8 +193,14 @@ variable "vpc_subnet_ids" {
   description = "Optional list of Subnets for the Lambda function."
 }
 
-variable "use_cors"{
-  type  = bool
-  default = false
+variable "use_cors" {
+  type        = bool
+  default     = false
   description = "Enable cross origin resource sharing"
+}
+
+variable "allowed_cors_origins" {
+  type        = list(string)
+  default     = []
+  description = "Origins allowed for CORS, in addition to cookie_domain when use_cors is true. A leading '*.' on the host matches subdomains, eg 'https://*.asf.alaska.edu'"
 }

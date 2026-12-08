@@ -20,8 +20,6 @@ on:
       # Optional
       AWS_ROLE_ARN:
         required: false
-      AWS_REGION:
-        required: false
       URS_CLIENT_ID:
         required: false
       EDL_APP_UID:
@@ -32,24 +30,25 @@ on:
 jobs:
   # Deploy to the test environment and run end to end tests
   test-end-to-end:
-    runs-on: ubuntu-latest
+    # Version of gdal installed depends on ubuntu version
+    runs-on: ubuntu-22.04
     environment: ${{ inputs.environment }}
     env:
       AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
       AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
-      AWS_DEFAULT_REGION: ${{ secrets.AWS_REGION }}
+      AWS_DEFAULT_REGION: ${{ vars.AWS_REGION }}
       DEPENDENCY_NAME: tea-dependencylayer-run.${{ github.run_id }}.zip
       CODE_NAME: tea-code-run.${{ github.run_id }}.zip
       YAML_NAME: tea-cloudformation-run.${{ github.run_id }}.yaml
 
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v7
 
       - name: Load environment defaults
         run: cat .github/workflows/config-public/${{ inputs.environment }}.env >> $GITHUB_ENV
 
-      - uses: actions/download-artifact@v3
+      - uses: actions/download-artifact@v8
 
       - name: Upload to AWS
         env:
@@ -160,7 +159,7 @@ jobs:
                   LambdaCodeS3Bucket="$CODE_BUCKET" \
                   LambdaCodeS3Key="${CODE_PREFIX}${CODE_NAME}" \
                   LambdaMemory="128" \
-                  LambdaTimeout="10" \
+                  LambdaTimeout="20" \
                   Loglevel="DEBUG" \
                   Logtype="json" \
                   Maturity="TEST"\
@@ -178,6 +177,10 @@ jobs:
                   VPCSecurityGroupIDs= \
                   VPCSubnetIDs=
 
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
       - name: Install GDAL library
         run: |
           sudo apt-get update
@@ -188,7 +191,7 @@ jobs:
           URS_USERNAME: ${{ secrets.URS_USERNAME }}
           URS_PASSWORD: ${{ secrets.URS_PASSWORD }}
         run: |
-          pip install -r requirements/requirements-test.txt GDAL==3.0.4
+          pip install -r requirements/requirements-test.txt GDAL==3.4.1
           pytest tests_e2e \
               --stack-name=$STACK_NAME \
               --test-results=asf.public.code/thin-egress-app/testresults.json \

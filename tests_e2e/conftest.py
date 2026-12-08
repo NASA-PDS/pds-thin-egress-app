@@ -34,7 +34,7 @@ def pytest_addoption(parser):
     parser.addoption(
         "--url",
         help=(
-            "The base URL of the API to test. "
+            "The base URL of the API to test. "  # ruff hint
             "If it is omitted then boto3 will be used to get the execute api URL"
         ),
         action="store",
@@ -95,7 +95,7 @@ def creds(_netrc):
     return CredsHelper(_netrc)
 
 
-class Secret():
+class Secret:
     def __init__(self, val):
         self.val = val
 
@@ -106,7 +106,7 @@ class Secret():
         return self.val
 
 
-class CredsHelper():
+class CredsHelper:
     def __init__(self, netrc_file):
         self.netrc_file = netrc_file
 
@@ -152,8 +152,8 @@ def _boto3_api_host(stack_name):
     client = boto3.client("apigateway")
     rest_apis = client.get_rest_apis()
 
-    for api in rest_apis['items']:
-        if api['name'] == f"{stack_name}-EgressGateway":
+    for api in rest_apis["items"]:
+        if api["name"] == f"{stack_name}-EgressGateway":
             return f"{api['id']}.execute-api.{client.meta.region_name}.amazonaws.com"
 
     raise Exception(f"Could not find API for the given stackname {stack_name}")
@@ -173,7 +173,7 @@ def urls(api_url):
     return UrlsConfig(api_url)
 
 
-class UrlsConfig():
+class UrlsConfig:
     _METADATA_FILE_NAME = "S1A_EW_GRDM_1SDH_20190206T190846_20190206T190951_025813_02DF0B_781A.iso.xml"
     METADATA_FILE = f"SA/METADATA_GRD_HS/{_METADATA_FILE_NAME}"
     METADATA_FILE_CH = f"SA/METADATA_GRD_HS_CH/{_METADATA_FILE_NAME}"
@@ -186,29 +186,92 @@ class UrlsConfig():
 
 
 @pytest.fixture(scope="module")
-def auth_cookies(urls, api_host, creds):
-    url = urls.join(urls.METADATA_FILE)
+def earthdata_auth_session():
     session = requests.session()
     # Disable automatic detection of .netrc.
     session.trust_env = False
+    return session
 
-    request = session.get(url)
-    url_earthdata = request.url
 
-    urs_username, urs_password = creds.get(url_earthdata)
-    session.get(url_earthdata, auth=requests.auth.HTTPBasicAuth(urs_username, str(urs_password)))
-    cookiejar = session.cookies
+@pytest.fixture(scope="module")
+def url_earthdata(urls, earthdata_auth_session):
+    url = urls.join(urls.METADATA_FILE)
+
+    request = earthdata_auth_session.get(url)
+    return request.url
+
+
+@pytest.fixture(scope="module")
+def urs_creds(url_earthdata, creds):
+
+    return creds.get(url_earthdata)
+
+
+@pytest.fixture(scope="module")
+def urs_username(urs_creds):
+    username, _ = urs_creds
+    return username
+
+
+@pytest.fixture(scope="module")
+def urs_password(urs_creds):
+    _, password = urs_creds
+    return password
+
+
+@pytest.fixture(scope="module")
+def auth_cookies(
+    earthdata_auth_session,
+    url_earthdata,
+    api_host,
+    urs_username,
+    urs_password,
+):
+    earthdata_auth_session.get(
+        url_earthdata,
+        auth=requests.auth.HTTPBasicAuth(urs_username, str(urs_password)),
+    )
+    cookiejar = earthdata_auth_session.cookies
 
     # Copy .asf.alaska.edu cookies to match API Address
     for z in cookiejar:
         if "asf.alaska.edu" in z.domain:
-            cookiejar.set_cookie(requests.cookies.create_cookie(
-                domain=api_host,
-                name=z.name,
-                value=z.value
-            ))
+            cookiejar.set_cookie(
+                requests.cookies.create_cookie(
+                    domain=api_host,
+                    name=z.name,
+                    value=z.value,
+                    expires=z.expires,
+                )
+            )
 
     return cookiejar
+
+
+@pytest.fixture(scope="module")
+def user_bearer_token(url_earthdata, urs_username, urs_password):
+    parse_result = urllib.parse.urlparse(url_earthdata)
+    edl_url = f"{parse_result.scheme}://{parse_result.netloc}"
+
+    # Create a new token
+    response = requests.post(
+        f"{edl_url}/api/users/token",
+        auth=requests.auth.HTTPBasicAuth(urs_username, str(urs_password)),
+    )
+    response.raise_for_status()
+
+    token = response.json()["access_token"]
+
+    yield token
+
+    # Revoke the token to clean up after ourselves. EDL only allows 2 active
+    # tokens at a time.
+    response = requests.post(
+        f"{edl_url}/api/users/revoke_token",
+        params={"token": token},
+        auth=requests.auth.HTTPBasicAuth(urs_username, str(urs_password)),
+    )
+    response.raise_for_status()
 
 
 # Functions that generate the JSON report file
@@ -250,20 +313,22 @@ def pytest_sessionfinish(session, exitstatus):
         color = "critical"
 
     # Write out the string
-    testresults = json.dumps({
-        "schemaVersion": 1,
-        "label": "Tests",
-        "message": message,
-        "color": color
-    })
+    testresults = json.dumps(
+        {
+            "schemaVersion": 1,
+            "label": "Tests",
+            "message": message,
+            "color": color,
+        }
+    )
 
     # Required to make the file public and usable as input for the badge.
     put_args = {
         "CacheControl": "no-cache",
         "Expires": datetime(2015, 1, 1),
         "ContentType": "application/json",
-        "ACL": "public-read"
+        "ACL": "public-read",
     }
 
     # Dump results to S3.
-    boto3.resource('s3').Object(s3_bucket, s3_object).put(Body=testresults, **put_args)
+    boto3.resource("s3").Object(s3_bucket, s3_object).put(Body=testresults, **put_args)
